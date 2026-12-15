@@ -1,0 +1,10 @@
+node_modules
+dist
+dist-server
+runtime
+.runtime
+.git
+.env
+.env.local
+.playwright-cli
+public/assets/aistudio

@@ -1,0 +1,73 @@
+name: Build & Release Kast-Pack
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-portable:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests & TypeScript check
+        run: |
+          npx tsx --test src/utils/*.test.ts
+          npm run lint
+
+      - name: Build production bundle
+        run: npm run build:portable
+
+      - name: Assemble Windows portable archive
+        env:
+          NODE_WIN_VER: '22.14.0'
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME:-v1.0.0}"
+          PKG_ROOT="release-staging/Kast-Pack"
+          mkdir -p "$PKG_ROOT/runtime"
+
+          cp -r dist "$PKG_ROOT/"
+          cp -r dist-server "$PKG_ROOT/"
+          cp start.bat start.sh package.json package-lock.json .env.example README.md "$PKG_ROOT/"
+
+          pushd "$PKG_ROOT" >/dev/null
+          npm ci --omit=dev --ignore-scripts
+          popd >/dev/null
+
+          curl -fsSL "https://nodejs.org/dist/v${NODE_WIN_VER}/node-v${NODE_WIN_VER}-win-x64.zip" -o /tmp/node-win.zip
+          unzip -q /tmp/node-win.zip -d /tmp/node-win-extract
+          mv /tmp/node-win-extract/node-v${NODE_WIN_VER}-win-x64/* "$PKG_ROOT/runtime/"
+          rm -rf /tmp/node-win.zip /tmp/node-win-extract
+
+          ARCHIVE_NAME="Kast-Pack-${TAG_NAME}-win-portable.zip"
+          (cd release-staging && zip -qr "../${ARCHIVE_NAME}" Kast-Pack)
+          echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE_NAME }}
+          path: ${{ env.ARCHIVE_NAME }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ARCHIVE_NAME }}
+          generate_release_notes: true

@@ -1567,7 +1567,7 @@ export default function App() {
             </button>
             <div className="flex items-center gap-2 lg:hidden">
               <FolderSync className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
-              <span className="font-display font-semibold text-slate-100 whitespace-nowrap">PackForge</span>
+              <span className="font-display font-semibold text-slate-100 whitespace-nowrap">Kast-Pack</span>
             </div>
             <div className="hidden lg:flex items-center gap-2 text-sm text-slate-400 truncate">
               <span>Сборки</span>

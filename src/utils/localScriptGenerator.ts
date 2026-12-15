@@ -15,7 +15,7 @@ export function generateStandaloneNodeScript(config: LocalScriptConfig): string 
 
   return `#!/usr/bin/env node
 /**
- * PackForge Standalone Local Updater (Node.js 18+)
+ * Kast-Pack Standalone Local Updater (Node.js 18+)
  * 1) Делает полный сжатый .zip-бэкап папки сборки (saves, config, mods, resourcepacks и т.д.)
  * 2) Анализирует все .jar-моды в mods/ и сохраняет таблицу-отчёт (mods-inventory.csv и mods-inventory.md)
  * 3) Проверяет совместимые обновления на Modrinth (по SHA-1 хешу и Mod ID) и CurseForge (если задан CURSEFORGE_API_KEY)
@@ -45,7 +45,7 @@ const CONFIG = {
 };
 
 const MODRINTH_API = 'https://api.modrinth.com/v2';
-const USER_AGENT = 'PackForge-LocalCLI/1.0';
+const USER_AGENT = 'KastPack-LocalCLI/1.0';
 
 async function sha1File(filePath) {
   const buf = await fs.readFile(filePath);
@@ -152,7 +152,7 @@ async function main() {
   const backupRoot = path.resolve(CONFIG.backupDir);
   const modsDir = path.join(sourceDir, 'mods');
 
-  console.log(\`PackForge: \${sourceDir} (MC \${CONFIG.mcVersion}, \${CONFIG.loader})\`);
+  console.log(\`Kast-Pack: \${sourceDir} (MC \${CONFIG.mcVersion}, \${CONFIG.loader})\`);
   await createCompressedBackup(sourceDir, backupRoot);
 
   console.log('[2/4] Инвентаризация модов...');
@@ -203,7 +203,7 @@ main().catch((err) => {
 export function generateBatchLauncher(): string {
   return `@echo off
 chcp 65001 >nul
-echo Запуск PackForge Local Updater...
+echo Запуск Kast-Pack Local Updater...
 node modpack-updater.mjs
 pause
 `;

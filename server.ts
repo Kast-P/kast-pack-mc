@@ -38,7 +38,7 @@ const CURSEFORGE_API = 'https://api.curseforge.com/v1';
 const CURSETOOLS_API = 'https://api.curse.tools/v1';
 const CURSEFORGE_WEB_API = 'https://www.curseforge.com/api/v1';
 const CFWIDGET_API = 'https://api.cfwidget.com/minecraft/mc-mods';
-const USER_AGENT = 'PackForge-ModpackUpdater/1.0 (contact@packforge.local)';
+const USER_AGENT = 'KastPack-ModpackUpdater/1.0 (https://kast-pack.ai.studio)';
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
@@ -3007,7 +3007,7 @@ async function createAppServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`PackForge server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Kast-Pack server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

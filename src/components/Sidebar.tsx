@@ -80,7 +80,7 @@ export function Sidebar({
       <div className="flex h-14 items-center gap-2.5 px-5 border-b border-slate-800/80">
         <FolderSync className="h-5 w-5 text-emerald-400 shrink-0" aria-hidden="true" />
         <span className="font-display text-lg font-semibold tracking-tight text-slate-100 whitespace-nowrap">
-          PackForge
+          Kast-Pack
         </span>
       </div>
 

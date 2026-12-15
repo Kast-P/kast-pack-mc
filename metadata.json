@@ -1,0 +1,6 @@
+{
+  "name": "PackForge — Minecraft Modpack Backup & Updater",
+  "description": "Инструмент для полного резервного копирования сборок Minecraft, инвентаризации модов и автоматического обновления через Modrinth и CurseForge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

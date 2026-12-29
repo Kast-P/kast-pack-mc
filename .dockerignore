@@ -8,3 +8,5 @@ runtime
 .env.local
 .playwright-cli
 public/assets/aistudio
+releases
+

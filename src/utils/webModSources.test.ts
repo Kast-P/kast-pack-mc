@@ -90,3 +90,22 @@ test('compactNormalize matches underscore and no-space mod IDs cleanly', () => {
   assert.equal(compactNormalize('mezz_config'), compactNormalize('MezzConfig'));
   assert.equal(compactNormalize('bits_n_bobs'), 'bitsnbobs');
 });
+
+test('parseExternalModUrl recognizes resourcepack and texture-packs URLs and direct .zip links', () => {
+  const mrRp = parseExternalModUrl('https://modrinth.com/resourcepack/faithful-32x');
+  assert.equal(mrRp.kind, 'modrinth');
+  assert.equal(mrRp.slug, 'faithful-32x');
+
+  const cfRp = parseExternalModUrl('https://www.curseforge.com/minecraft/texture-packs/fresh-animations');
+  assert.equal(cfRp.kind, 'curseforge');
+  assert.equal(cfRp.slug, 'fresh-animations');
+
+  const miRp = parseExternalModUrl('https://minecraft-inside.ru/resource-packs/170001-faithful.html');
+  assert.equal(miRp.kind, 'minecraft-inside');
+  assert.equal(miRp.slug, 'faithful');
+
+  const directZip = parseExternalModUrl('https://example.com/packs/my-pack-1.21.1.zip');
+  assert.equal(directZip.kind, 'direct_zip');
+  assert.equal(directZip.query, 'my-pack-1.21.1.zip');
+});
+

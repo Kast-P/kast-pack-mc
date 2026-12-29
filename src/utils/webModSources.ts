@@ -1,5 +1,5 @@
 export interface ParsedExternalModQuery {
-  kind: 'minecraft-inside' | 'modrinth' | 'curseforge' | 'github' | 'direct_jar' | 'webpage' | 'query';
+  kind: 'minecraft-inside' | 'modrinth' | 'curseforge' | 'github' | 'direct_jar' | 'direct_zip' | 'webpage' | 'query';
   query: string;
   slug?: string;
   url?: string;
@@ -25,7 +25,7 @@ export function parseExternalModUrl(rawInput: string): ParsedExternalModQuery {
     }
   } else if (
     /^(?:www\.)?(?:minecraft-inside\.ru|curseforge\.com|modrinth\.com|github\.com)\/\S+$/i.test(trimmed) ||
-    /^[a-z0-9.-]+\.[a-z]{2,}\/\S+\.jar(?:\?\S*)?$/i.test(trimmed)
+    /^[a-z0-9.-]+\.[a-z]{2,}\/\S+\.(?:jar|zip)(?:\?\S*)?$/i.test(trimmed)
   ) {
     try {
       parsed = new URL(`https://${trimmed}`);
@@ -42,11 +42,11 @@ export function parseExternalModUrl(rawInput: string): ParsedExternalModQuery {
   const pathname = parsed.pathname;
 
   if (host === 'minecraft-inside.ru' || host.endsWith('.minecraft-inside.ru')) {
-    // e.g. /mods/166686-forgematica.html -> forgematica
-    const match = pathname.match(/\/mods\/\d+-([a-z0-9_-]+?)(?:\.html)?\/?$/i);
+    // e.g. /mods/166686-forgematica.html or /resource-packs/12345-faithful.html
+    const match = pathname.match(/\/(?:mods|resource-packs|textures|resourcepacks)\/\d+-([a-z0-9_-]+?)(?:\.html)?\/?$/i);
     const slug = match?.[1]
       ? match[1].toLowerCase()
-      : pathname.split('/').filter(Boolean).pop()?.replace(/\.html$/i, '') || '';
+      : pathname.split('/').filter(Boolean).pop()?.replace(/^\d+-/, '').replace(/\.html$/i, '') || '';
     const cleanQuery = slug.replace(/[-_]+/g, ' ').trim();
     return {
       kind: 'minecraft-inside',
@@ -57,7 +57,7 @@ export function parseExternalModUrl(rawInput: string): ParsedExternalModQuery {
   }
 
   if (host === 'modrinth.com') {
-    const match = pathname.match(/\/(?:mod|plugin|datapack|project)\/([^/]+)/i);
+    const match = pathname.match(/\/(?:mod|resourcepack|shader|plugin|datapack|project)\/([^/]+)/i);
     const slug = match?.[1]?.toLowerCase() || '';
     return {
       kind: 'modrinth',
@@ -68,7 +68,7 @@ export function parseExternalModUrl(rawInput: string): ParsedExternalModQuery {
   }
 
   if (host === 'curseforge.com') {
-    const match = pathname.match(/\/minecraft\/mc-mods\/([^/]+)/i);
+    const match = pathname.match(/\/minecraft\/(?:mc-mods|texture-packs|shaders)\/([^/]+)/i);
     const slug = match?.[1]?.toLowerCase() || '';
     return {
       kind: 'curseforge',
@@ -98,6 +98,16 @@ export function parseExternalModUrl(rawInput: string): ParsedExternalModQuery {
       kind: 'direct_jar',
       query: fileName,
       slug: fileName.replace(/\.jar$/i, '').toLowerCase(),
+      url: parsed.toString(),
+    };
+  }
+
+  if (/\.zip(?:$|\?)/i.test(pathname)) {
+    const fileName = pathname.split('/').pop() || 'resourcepack.zip';
+    return {
+      kind: 'direct_zip',
+      query: fileName,
+      slug: fileName.replace(/\.zip$/i, '').toLowerCase(),
       url: parsed.toString(),
     };
   }
@@ -258,3 +268,35 @@ export function buildExternalSearchLinks(
     },
   ];
 }
+
+export function buildResourcePackSearchLinks(
+  query: string,
+  mcVersion: string
+): ExternalSearchLink[] {
+  const clean = query.trim();
+  if (!clean) return [];
+  const fullQuery = `${clean} minecraft ${mcVersion} resource pack`.replace(/\s+/g, ' ').trim();
+  return [
+    {
+      label: 'Modrinth',
+      url: `https://modrinth.com/resourcepacks?q=${encodeURIComponent(clean)}&g=${encodeURIComponent(mcVersion)}`,
+    },
+    {
+      label: 'CurseForge',
+      url: `https://www.curseforge.com/minecraft/search?search=${encodeURIComponent(clean)}&class=texture-packs`,
+    },
+    {
+      label: 'Minecraft-Inside',
+      url: `https://www.google.com/search?q=${encodeURIComponent(`site:minecraft-inside.ru/resource-packs ${clean} ${mcVersion}`)}`,
+    },
+    {
+      label: 'Google',
+      url: `https://www.google.com/search?q=${encodeURIComponent(fullQuery)}`,
+    },
+    {
+      label: 'Яндекс',
+      url: `https://yandex.ru/search/?text=${encodeURIComponent(fullQuery)}`,
+    },
+  ];
+}
+

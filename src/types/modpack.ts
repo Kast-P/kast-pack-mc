@@ -105,13 +105,14 @@ export interface ModpackEnvironment {
   totalFiles: number;
   totalSizeBytes: number;
   modsCount: number;
+  resourcePacksCount?: number;
   hasSaves: boolean;
   savesCount: number;
   hasConfig: boolean;
   hasResourcePacks: boolean;
   hasShaderPacks: boolean;
   detectedFrom: string;
-  accessMode: 'fs_access' | 'directory_input' | 'demo';
+  accessMode: 'fs_access' | 'directory_input' | 'created' | 'demo';
 }
 
 export interface BackupRecord {
@@ -248,4 +249,99 @@ export interface InstallInspectionResult {
   externalSearchLinks: Array<{ label: string; url: string }>;
 }
 
+export interface LoaderVersionOption {
+  version: string;
+  mcVersion: string;
+  loader: Exclude<ModLoader, 'unknown'>;
+  stable: boolean;
+  tag?: 'recommended' | 'latest' | 'stable' | 'beta';
+  installerUrl: string;
+  installerFileName: string;
+  profileJsonUrl?: string;
+  sourceLabel: string;
+}
 
+export interface PreparedLoaderFile {
+  relativePath: string;
+  size: number;
+  base64: string;
+}
+
+export interface PreparedLoaderBundle {
+  packName: string;
+  mcVersion: string;
+  loader: Exclude<ModLoader, 'unknown'>;
+  loaderVersion: string;
+  profileId: string;
+  sourceUrl: string;
+  unpackedFiles: string[];
+  files: PreparedLoaderFile[];
+}
+
+export interface ResourcePackUpdateMatch {
+  source: ModSource;
+  projectId: string;
+  projectSlug?: string;
+  projectTitle: string;
+  projectUrl: string;
+  iconUrl?: string;
+  latestVersionNumber: string;
+  latestVersionId: string;
+  latestFileName: string;
+  latestFileSize: number;
+  latestFileSha1?: string;
+  downloadUrl: string;
+  datePublished: string;
+  gameVersions: string[];
+  matchedBy: 'hash' | 'slug' | 'name_search';
+}
+
+export interface ParsedResourcePack {
+  id: string;
+  fileName: string;
+  relativePath: string;
+  name: string;
+  description?: string;
+  packFormat: number;
+  mcVersionHint?: string;
+  iconDataUrl?: string;
+  installedDatePublished?: string;
+  homepageUrl?: string;
+  fileSize: number;
+  sha1: string;
+  isDirectory?: boolean;
+  selected: boolean;
+  updateStatus: ModUpdateStatus;
+  updateError?: string;
+  updateInfo?: ResourcePackUpdateMatch;
+}
+
+export interface WebResourcePackSearchResult {
+  id: string;
+  source: 'modrinth' | 'curseforge' | 'github' | 'minecraft-inside' | 'web';
+  title: string;
+  description?: string;
+  iconUrl?: string;
+  projectUrl: string;
+  versionNumber?: string;
+  fileName?: string;
+  fileSize?: number;
+  downloadUrl?: string;
+  datePublished?: string;
+  gameVersions?: string[];
+  note?: string;
+}
+
+export interface ResourcePackInstallInspection {
+  found: boolean;
+  queryUsed: string;
+  packMatch?: ResourcePackUpdateMatch;
+  note?: string;
+  externalSearchLinks: Array<{ label: string; url: string }>;
+}
+
+export interface StagedResourcePackItem {
+  fileName: string;
+  kind: 'update' | 'install';
+  bytes: Uint8Array;
+}

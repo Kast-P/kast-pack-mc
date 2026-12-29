@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'node:fs';
 import path from 'path';
 import {
   isUpdateAvailable,
@@ -2989,6 +2990,22 @@ async function createAppServer() {
         error: err instanceof Error ? err.message : 'Ошибка скачивания файла',
       });
     }
+  });
+
+  app.get('/downloads/:fileName', (req, res) => {
+    const rawName = String(req.params.fileName || '');
+    const safeName = path.basename(rawName);
+    if (!/^Kast-Pack-[a-zA-Z0-9._-]+\.zip$/.test(safeName)) {
+      res.status(404).json({ error: 'Release archive not found' });
+      return;
+    }
+    const releasesDir = path.resolve(process.cwd(), 'releases');
+    const filePath = path.resolve(releasesDir, safeName);
+    if (!filePath.startsWith(releasesDir + path.sep) || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Release archive not built yet' });
+      return;
+    }
+    res.download(filePath, safeName);
   });
 
   if (process.env.NODE_ENV === 'production') {

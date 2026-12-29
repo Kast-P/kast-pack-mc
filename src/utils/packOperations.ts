@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
-import type { ParsedMod, VirtualPackFile } from '../types/modpack';
+import type { ParsedMod, ParsedResourcePack, VirtualPackFile } from '../types/modpack';
 import { parseJarMetadata } from './modParser';
+import { extractPngDataUrl, mapPackFormatToMcHint, parseResourcePackArchive, stripMcFormatting } from './resourcePackParser';
 
 export async function computeSha1Hex(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
@@ -493,4 +494,246 @@ export async function removeModFromDirectoryHandle(
     // Already removed
   }
 }
+
+export async function parseAllResourcePacksFromFiles(
+  files: VirtualPackFile[],
+  onProgress?: (done: number, total: number) => void,
+  skippedOut?: string[]
+): Promise<ParsedResourcePack[]> {
+  const zipPacks = files.filter((f) => {
+    const norm = f.relativePath.replace(/\\/g, '/').toLowerCase();
+    return norm.startsWith('resourcepacks/') && norm.endsWith('.zip') && !norm.slice(14).includes('/');
+  });
+
+  // Also detect unpacked folder resource packs: resourcepacks/<folderName>/pack.mcmeta
+  const unpackedMap = new Map<
+    string,
+    { folderName: string; mcmeta: VirtualPackFile; png?: VirtualPackFile; files: VirtualPackFile[] }
+  >();
+
+  for (const f of files) {
+    const norm = f.relativePath.replace(/\\/g, '/');
+    const lower = norm.toLowerCase();
+    if (!lower.startsWith('resourcepacks/')) continue;
+    const rest = norm.slice(14);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx <= 0) continue;
+    const folderName = rest.slice(0, slashIdx);
+    const subLower = rest.slice(slashIdx + 1).toLowerCase();
+    let entry = unpackedMap.get(folderName);
+    if (!entry) {
+      entry = { folderName, mcmeta: f, files: [] };
+      unpackedMap.set(folderName, entry);
+    }
+    entry.files.push(f);
+    if (subLower === 'pack.mcmeta') {
+      entry.mcmeta = f;
+    } else if (subLower === 'pack.png') {
+      entry.png = f;
+    }
+  }
+
+  const unpackedFolders = Array.from(unpackedMap.values()).filter((u) =>
+    u.mcmeta.relativePath.toLowerCase().endsWith('/pack.mcmeta')
+  );
+
+  const parsed: ParsedResourcePack[] = [];
+  const total = zipPacks.length + unpackedFolders.length;
+  let done = 0;
+
+  for (const vf of zipPacks) {
+    const fileName = vf.relativePath.split('/').pop() || vf.relativePath;
+    try {
+      const bytes = await readPackFileBytesSafely(vf);
+      const [meta, sha1] = await Promise.all([
+        parseResourcePackArchive(fileName, bytes),
+        computeSha1Hex(bytes),
+      ]);
+      parsed.push({
+        id: fileName,
+        fileName,
+        relativePath: vf.relativePath,
+        name: meta.name,
+        description: meta.description,
+        packFormat: meta.packFormat,
+        mcVersionHint: meta.mcVersionHint,
+        iconDataUrl: meta.iconDataUrl,
+        fileSize: vf.size,
+        sha1,
+        selected: false,
+        updateStatus: 'pending',
+      });
+    } catch {
+      skippedOut?.push(vf.relativePath);
+    }
+    done++;
+    onProgress?.(done, total);
+  }
+
+  for (const folder of unpackedFolders) {
+    try {
+      const rawText = new TextDecoder().decode(await readPackFileBytesSafely(folder.mcmeta));
+      const mcmetaJson = JSON.parse(rawText) as {
+        pack?: { pack_format?: number; description?: unknown };
+      };
+      const packFormat = typeof mcmetaJson?.pack?.pack_format === 'number' ? mcmetaJson.pack.pack_format : 0;
+      const description = stripMcFormatting(mcmetaJson?.pack?.description) || undefined;
+      let iconDataUrl: string | undefined;
+      if (folder.png) {
+        iconDataUrl = extractPngDataUrl(await readPackFileBytesSafely(folder.png));
+      }
+      const totalSize = folder.files.reduce((s, f) => s + f.size, 0);
+      parsed.push({
+        id: `dir:${folder.folderName}`,
+        fileName: folder.folderName,
+        relativePath: `resourcepacks/${folder.folderName}`,
+        name: folder.folderName.replace(/[_-]+/g, ' '),
+        description,
+        packFormat,
+        mcVersionHint: mapPackFormatToMcHint(packFormat),
+        iconDataUrl,
+        fileSize: totalSize,
+        sha1: '',
+        isDirectory: true,
+        selected: false,
+        updateStatus: 'pending',
+      });
+    } catch {
+      skippedOut?.push(`resourcepacks/${folder.folderName}`);
+    }
+    done++;
+    onProgress?.(done, total);
+  }
+
+  return parsed.sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+}
+
+export function mergeUpdatedResourcePackFiles(
+  currentFiles: VirtualPackFile[],
+  updates: Array<{ oldRelativePath: string; newFileName: string; newBytes: Uint8Array }>
+): VirtualPackFile[] {
+  if (updates.length === 0) return currentFiles;
+  const oldPaths = new Set(updates.map((u) => u.oldRelativePath.replace(/\\/g, '/')));
+  const newPaths = new Set(updates.map((u) => `resourcepacks/${u.newFileName}`));
+
+  const kept = currentFiles.filter((f) => {
+    const norm = f.relativePath.replace(/\\/g, '/');
+    return !oldPaths.has(norm) && !newPaths.has(norm);
+  });
+
+  const added: VirtualPackFile[] = updates.map((u) => ({
+    relativePath: `resourcepacks/${u.newFileName}`,
+    size: u.newBytes.byteLength,
+    cachedBytes: u.newBytes,
+    getBytes: async () => u.newBytes,
+  }));
+
+  return [...kept, ...added];
+}
+
+export function removeResourcePacksFromPackFiles(
+  currentFiles: VirtualPackFile[],
+  relativePathsToRemove: string[]
+): VirtualPackFile[] {
+  if (relativePathsToRemove.length === 0) return currentFiles;
+  const targetsLower = relativePathsToRemove.map((p) => p.replace(/\\/g, '/').toLowerCase());
+  return currentFiles.filter((f) => {
+    const norm = f.relativePath.replace(/\\/g, '/').toLowerCase();
+    return !targetsLower.some((t) => norm === t || norm.startsWith(`${t}/`));
+  });
+}
+
+export async function buildResourcePacksZipArchive(
+  files: VirtualPackFile[],
+  onProgress?: (percent: number, currentFile: string) => void
+): Promise<{ blob: Blob; fileCount: number; skippedFiles: string[] }> {
+  const zip = new JSZip();
+  const rpFiles = files.filter((f) => {
+    const norm = f.relativePath.replace(/\\/g, '/').toLowerCase();
+    return norm.startsWith('resourcepacks/');
+  });
+
+  let packedCount = 0;
+  const skippedFiles: string[] = [];
+
+  for (let i = 0; i < rpFiles.length; i++) {
+    const f = rpFiles[i];
+    try {
+      const bytes = await readPackFileBytesSafely(f);
+      zip.file(f.relativePath, bytes);
+      packedCount++;
+    } catch {
+      skippedFiles.push(f.relativePath);
+    }
+    onProgress?.(Math.round(((i + 1) / Math.max(rpFiles.length, 1)) * 70), f.relativePath);
+  }
+
+  const blob = await zip.generateAsync(
+    { type: 'blob', compression: 'STORE' },
+    (meta) => onProgress?.(70 + Math.round(meta.percent * 0.3), meta.currentFile || 'Сборка архива ресурспаков...')
+  );
+
+  return { blob, fileCount: packedCount, skippedFiles };
+}
+
+export async function replaceResourcePackInDirectoryHandle(
+  rootHandleUnknown: unknown,
+  oldFileName: string,
+  newFileName: string,
+  newBytes: Uint8Array
+): Promise<void> {
+  const rootHandle = rootHandleUnknown as DirectoryHandleLike;
+  const rpDir = await rootHandle.getDirectoryHandle('resourcepacks', { create: true });
+  const newHandle = await rpDir.getFileHandle(newFileName, { create: true });
+  const writable = await newHandle.createWritable();
+  await writable.write(newBytes);
+  await writable.close();
+
+  if (oldFileName && oldFileName !== newFileName) {
+    try {
+      await rpDir.removeEntry(oldFileName);
+    } catch {
+      // ignore if missing
+    }
+  }
+}
+
+export async function removeResourcePackFromDirectoryHandle(
+  rootHandleUnknown: unknown,
+  fileName: string
+): Promise<void> {
+  if (!fileName) return;
+  const rootHandle = rootHandleUnknown as DirectoryHandleLike;
+  const rpDir = await rootHandle.getDirectoryHandle('resourcepacks', { create: false });
+  try {
+    await rpDir.removeEntry(fileName);
+  } catch {
+    // ignore
+  }
+}
+
+export async function writePackFilesToDirectoryHandle(
+  rootHandleUnknown: unknown,
+  files: VirtualPackFile[],
+  ensureFolders: string[] = ['mods', 'resourcepacks', 'config', 'shaderpacks']
+): Promise<void> {
+  const rootHandle = rootHandleUnknown as DirectoryHandleLike;
+  for (const folder of ensureFolders) {
+    await rootHandle.getDirectoryHandle(folder, { create: true });
+  }
+  for (const vf of files) {
+    const parts = vf.relativePath.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (parts.length === 0) continue;
+    let currentDir = rootHandle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      currentDir = await currentDir.getDirectoryHandle(parts[i], { create: true });
+    }
+    const fileHandle = await currentDir.getFileHandle(parts[parts.length - 1], { create: true });
+    const bytes = await readPackFileBytesSafely(vf);
+    const writable = await fileHandle.createWritable();
+    await writable.write(bytes);
+    await writable.close();
+  }
+}
+
 

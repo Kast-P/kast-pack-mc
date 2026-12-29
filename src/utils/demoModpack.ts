@@ -299,5 +299,38 @@ export async function createDemoModpackFiles(presetId: string): Promise<{
     });
   }
 
+  // Minimal valid 1x1 emerald PNG icon for demo resource packs
+  const samplePngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEklEQVR42mNk+M9QzwAEjDAGACc0AwU45h0VAAAAAElFTkSuQmCC';
+  const samplePngBytes = Uint8Array.from(atob(samplePngBase64), (c) => c.charCodeAt(0));
+  const demoFormat = preset.mcVersion.startsWith('1.21') ? 34 : 15;
+
+  const rpSpecs = [
+    {
+      fileName: 'Faithful_32x_Demo.zip',
+      description: '§aFaithful 32x §7— классические детализированные текстуры',
+    },
+    {
+      fileName: 'FreshAnimations_Demo.zip',
+      description: '§eFresh Animations §7— плавные анимации мобов Minecraft',
+    },
+  ];
+
+  for (const rp of rpSpecs) {
+    const rpZip = new JSZip();
+    rpZip.file(
+      'pack.mcmeta',
+      JSON.stringify({ pack: { pack_format: demoFormat, description: rp.description } }, null, 2)
+    );
+    rpZip.file('pack.png', samplePngBytes);
+    const rpBytes = await rpZip.generateAsync({ type: 'uint8array' });
+    files.push({
+      relativePath: `resourcepacks/${rp.fileName}`,
+      size: rpBytes.length,
+      getBytes: async () => rpBytes,
+    });
+  }
+
   return { packName: preset.packName, files };
 }
+

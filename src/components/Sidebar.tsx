@@ -1,25 +1,34 @@
 import {
   Archive,
   ArrowRightLeft,
+  FolderPlus,
   FolderSync,
   HardDrive,
+  Image as ImageIcon,
   Layers,
-  Terminal,
+  Server,
+  Settings,
 } from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
 import type { ModpackEnvironment } from '../types/modpack';
 
 export type ActiveTab =
   | 'overview'
+  | 'create'
   | 'mods'
+  | 'resourcepacks'
+  | 'serverpack'
   | 'migration'
   | 'backups'
-  | 'script';
+  | 'settings';
 
 interface SidebarProps {
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
   env: ModpackEnvironment | null;
   modsCount: number;
+  resourcePacksCount: number;
+  resourcePackUpdatesCount: number;
   updatesCount: number;
   issuesCount: number;
   migrationReadyCount: number;
@@ -33,6 +42,8 @@ export function Sidebar({
   onSelectTab,
   env,
   modsCount,
+  resourcePacksCount,
+  resourcePackUpdatesCount,
   updatesCount,
   issuesCount,
   migrationReadyCount,
@@ -40,8 +51,17 @@ export function Sidebar({
   backupsCount,
   curseforgeConfigured,
 }: SidebarProps) {
-  const modsBadgeCount = updatesCount > 0 ? updatesCount : issuesCount > 0 ? issuesCount : modsCount > 0 ? modsCount : undefined;
+  const { t } = useI18n();
+
+  const modsBadgeCount =
+    updatesCount > 0 ? updatesCount : issuesCount > 0 ? issuesCount : modsCount > 0 ? modsCount : undefined;
   const modsBadgeTone: 'emerald' | 'amber' = updatesCount === 0 && issuesCount > 0 ? 'amber' : 'emerald';
+  const rpBadgeCount =
+    resourcePackUpdatesCount > 0
+      ? resourcePackUpdatesCount
+      : resourcePacksCount > 0
+        ? resourcePacksCount
+        : undefined;
 
   const navItems: Array<{
     id: ActiveTab;
@@ -50,30 +70,41 @@ export function Sidebar({
     count?: number;
     tone?: 'emerald' | 'amber';
   }> = [
-    { id: 'overview', label: 'Обзор и бэкап', icon: HardDrive },
+    { id: 'overview', label: t('nav.overview'), icon: HardDrive },
+    { id: 'create', label: t('nav.create'), icon: FolderPlus },
     {
       id: 'mods',
-      label: 'Моды',
+      label: t('nav.mods'),
       icon: Layers,
       count: modsBadgeCount,
       tone: modsBadgeTone,
     },
     {
+      id: 'resourcepacks',
+      label: t('nav.resourcepacks'),
+      icon: ImageIcon,
+      count: rpBadgeCount,
+      tone: resourcePackUpdatesCount > 0 ? 'amber' : 'emerald',
+    },
+    { id: 'serverpack', label: t('nav.serverpack'), icon: Server },
+    {
       id: 'migration',
-      label: 'Перенос сборки',
+      label: t('nav.migration'),
       icon: ArrowRightLeft,
       count: migrationReadyCount > 0 ? migrationReadyCount : undefined,
       tone: 'emerald',
     },
     {
       id: 'backups',
-      label: 'Архивы бэкапов',
+      label: t('nav.backups'),
       icon: Archive,
       count: backupsCount > 0 ? backupsCount : undefined,
       tone: 'emerald',
     },
-    { id: 'script', label: 'Локальный скрипт', icon: Terminal },
+    { id: 'settings', label: t('nav.settings'), icon: Settings },
   ];
+
+  const sourcesLabel = curseforgeConfigured ? 'Modrinth · CurseForge' : 'Modrinth · Web';
 
   return (
     <aside className="hidden lg:flex lg:w-[252px] lg:shrink-0 lg:flex-col border-r border-slate-800/80 bg-[#0F141B]">
@@ -84,7 +115,7 @@ export function Sidebar({
         </span>
       </div>
 
-      <nav aria-label="Разделы управления" className="flex-1 px-3 py-4 space-y-1">
+      <nav aria-label={t('nav.aria')} className="flex-1 px-3 py-4 space-y-1">
         {navItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
@@ -130,15 +161,15 @@ export function Sidebar({
             </div>
             {stagedCount > 0 && (
               <div className="font-mono text-[12px] text-emerald-400 tabular-nums pt-0.5">
-                Добавлено в набор: +{stagedCount}
+                {t('nav.stagedAdded', { count: stagedCount })}
               </div>
             )}
           </div>
         ) : (
-          <div className="text-slate-500">Сборка не выбрана</div>
+          <div className="text-slate-500">{t('nav.noPackSelected')}</div>
         )}
         <div className="pt-2 border-t border-slate-800/60 text-[12px] text-slate-500">
-          Источники: Modrinth{curseforgeConfigured ? ' · CurseForge' : ' · Web'}
+          {t('nav.sources', { sources: sourcesLabel })}
         </div>
       </div>
     </aside>

@@ -10,9 +10,16 @@ import type {
   ModpackEnvironment,
   ModUpdateMatch,
   ParsedMod,
+  ParsedResourcePack,
+  PreparedLoaderBundle,
+  ResourcePackInstallInspection,
+  ResourcePackUpdateMatch,
+  ServerModClassification,
   StagedArchiveItem,
+  StagedResourcePackItem,
   VirtualPackFile,
   WebModSearchResult,
+  WebResourcePackSearchResult,
 } from './types/modpack';
 import type { ExternalSearchLink } from './utils/webModSources';
 import {
@@ -22,6 +29,11 @@ import {
   exportModsToMarkdown,
   parseJarMetadata,
 } from './utils/modParser';
+import {
+  exportResourcePacksToCsv,
+  exportResourcePacksToMarkdown,
+  parseResourcePackArchive,
+} from './utils/resourcePackParser';
 import {
   analyzeDateCompatibility,
   computeDeletionPlan,
@@ -36,44 +48,69 @@ import { createDemoModpackFiles } from './utils/demoModpack';
 import {
   buildModpackZipArchive,
   buildModsZipArchive,
+  buildResourcePacksZipArchive,
+  buildServerPackZipArchive,
   computeSha1Hex,
   mergeUpdatedPackFiles,
+  mergeUpdatedResourcePackFiles,
   parseAllModsFromFiles,
-  readFilesFromDirectoryPicker,
+  parseAllResourcePacksFromFiles,
   readFilesFromFileList,
-  removeModFromDirectoryHandle,
   removeModsFromPackFiles,
-  replaceModInDirectoryHandle,
-  saveBackupToDirectoryHandle,
-  saveBackupToPickedFolder,
+  removeResourcePacksFromPackFiles,
   triggerBlobDownload,
   triggerTextDownload,
   type UpdatedModEntry,
 } from './utils/packOperations';
 import { Sidebar, type ActiveTab } from './components/Sidebar';
 import { EmptyPackState } from './components/EmptyPackState';
-import { OverviewBackupPanel, type BackupDestination } from './components/OverviewBackupPanel';
+import { OverviewBackupPanel } from './components/OverviewBackupPanel';
 import { ModsTablePanel } from './components/ModsTablePanel';
 import { ModDeleteModal, ModInstallModal } from './components/ModActionModals';
 import { BackupsHistoryPanel } from './components/BackupsHistoryPanel';
-import { LocalScriptPanel } from './components/LocalScriptPanel';
+import { SettingsPanel } from './components/SettingsPanel';
 import { MigrationPanel } from './components/MigrationPanel';
+import { CreatePackPanel } from './components/CreatePackPanel';
+import { ResourcePacksPanel } from './components/ResourcePacksPanel';
+import { ResourcePackDeleteModal, ResourcePackInstallModal } from './components/ResourcePackModals';
+import { ServerPackPanel } from './components/ServerPackPanel';
+import { useI18n } from './i18n/I18nContext';
 
 export default function App() {
+  const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [env, setEnv] = useState<ModpackEnvironment | null>(null);
   const [packFiles, setPackFiles] = useState<VirtualPackFile[]>([]);
   const [mods, setMods] = useState<ParsedMod[]>([]);
-  const [dirHandle, setDirHandle] = useState<unknown>(null);
+  const [resourcePacks, setResourcePacks] = useState<ParsedResourcePack[]>([]);
+  const [stagedResourcePacks, setStagedResourcePacks] = useState<StagedResourcePackItem[]>([]);
+  const [isCheckingRpUpdates, setIsCheckingRpUpdates] = useState(false);
+  const [isApplyingRpUpdates, setIsApplyingRpUpdates] = useState(false);
+  const [isPackingResourcePacks, setIsPackingResourcePacks] = useState(false);
+  const [pendingDeleteRpId, setPendingDeleteRpId] = useState<string | null>(null);
+  const [isDeletingRp, setIsDeletingRp] = useState(false);
+  const [isRpInstallModalOpen, setIsRpInstallModalOpen] = useState(false);
+  const [rpWebSearchQuery, setRpWebSearchQuery] = useState('');
+  const [rpWebSearchResults, setRpWebSearchResults] = useState<WebResourcePackSearchResult[]>([]);
+  const [rpWebSearchExternalLinks, setRpWebSearchExternalLinks] = useState<ExternalSearchLink[]>([]);
+  const [rpWebSearchNote, setRpWebSearchNote] = useState<string | null>(null);
+  const [isRpWebSearching, setIsRpWebSearching] = useState(false);
+  const [installingWebRpId, setInstallingWebRpId] = useState<string | null>(null);
+
+  const [serverClassifications, setServerClassifications] = useState<ServerModClassification[]>([]);
+  const [isClassifyingServer, setIsClassifyingServer] = useState(false);
+  const [isBuildingServerZip, setIsBuildingServerZip] = useState(false);
+  const [serverBuildProgress, setServerBuildProgress] = useState(0);
+  const [serverBuildCurrentFile, setServerBuildCurrentFile] = useState('');
+  const [serverIncludeConfig, setServerIncludeConfig] = useState(true);
+  const [serverIncludeScripts, setServerIncludeScripts] = useState(true);
 
   const [selectedPresetId, setSelectedPresetId] = useState('fabric-1-20-1');
   const [isLoadingPack, setIsLoadingPack] = useState(false);
   const [loadNotice, setLoadNotice] = useState<string | null>(null);
 
-  const [backupDest, setBackupDest] = useState<BackupDestination>('download');
-  const [backupSubfolder, setBackupSubfolder] = useState('backups');
   const [isBackingUp, setIsBackingUp] = useState(false);
   const [backupProgress, setBackupProgress] = useState(0);
   const [backupCurrentFile, setBackupCurrentFile] = useState('');
@@ -117,10 +154,6 @@ export default function App() {
 
   const directoryInputRef = useRef<HTMLInputElement | null>(null);
 
-  const supportsFsAccess =
-    typeof window !== 'undefined' &&
-    typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
-
   useEffect(() => {
     fetch('/api/capabilities')
       .then((r) => (r.ok ? r.json() : null))
@@ -141,12 +174,18 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  const syncEnvCounts = (nextMods: ParsedMod[], nextFiles: VirtualPackFile[]) => {
+  const syncEnvCounts = (
+    nextMods: ParsedMod[],
+    nextFiles: VirtualPackFile[],
+    nextRps?: ParsedResourcePack[]
+  ) => {
     setEnv((prev) =>
       prev
         ? {
             ...prev,
             modsCount: nextMods.length,
+            resourcePacksCount: nextRps !== undefined ? nextRps.length : prev.resourcePacksCount ?? resourcePacks.length,
+            hasResourcePacks: (nextRps !== undefined ? nextRps.length : resourcePacks.length) > 0 || prev.hasResourcePacks,
             totalFiles: nextFiles.length,
             totalSizeBytes: nextFiles.reduce((sum, f) => sum + f.size, 0),
           }
@@ -194,66 +233,58 @@ export default function App() {
     packName: string,
     files: VirtualPackFile[],
     accessMode: ModpackEnvironment['accessMode'],
-    handle: unknown = null
+    targetTabAfterLoad: ActiveTab = 'overview'
   ) => {
     setIsLoadingPack(true);
     setLoadNotice(null);
     setStatusBanner(null);
     setStagedItems([]);
+    setStagedResourcePacks([]);
     setPendingDeleteModId(null);
+    setPendingDeleteRpId(null);
     setMigrationSummary(null);
     setMigrationResults([]);
     setSelectedMigrationIds(new Set());
     setWebSearchResults([]);
     setWebSearchExternalLinks([]);
     setWebSearchNote(null);
+    setRpWebSearchResults([]);
+    setRpWebSearchExternalLinks([]);
+    setRpWebSearchNote(null);
+    setServerClassifications([]);
     try {
       const skippedMods: string[] = [];
-      const parsedMods = await parseAllModsFromFiles(files, undefined, skippedMods);
+      const [parsedMods, parsedRps] = await Promise.all([
+        parseAllModsFromFiles(files, undefined, skippedMods),
+        parseAllResourcePacksFromFiles(files),
+      ]);
       const detectedEnv = await detectModpackEnvironment(packName, files, parsedMods, accessMode);
+      detectedEnv.resourcePacksCount = parsedRps.length;
+      if (parsedRps.length > 0) detectedEnv.hasResourcePacks = true;
       const localIssues = analyzeLocalDependencies(parsedMods);
       setPackFiles(files);
       setMods(parsedMods);
+      setResourcePacks(parsedRps);
       setDependencyIssues(localIssues);
       setEnv(detectedEnv);
       setTargetLoader(detectedEnv.loader === 'unknown' ? 'neoforge' : detectedEnv.loader);
       setTargetMcVersion(detectedEnv.mcVersion === '1.21.4' ? '1.21.10' : '1.21.4');
-      setDirHandle(handle);
-      if (accessMode === 'fs_access') {
-        setBackupDest('subfolder');
-      } else {
-        setBackupDest('download');
-      }
       if (skippedMods.length > 0) {
         setStatusBanner({
           type: 'error',
-          text: `Часть файлов модов (${skippedMods.length}) оказалась заблокирована системой или облаком и была пропущена. Закройте игру/лаунчер и выберите папку повторно, если они нужны в архиве.`,
+          text: `Часть файлов модов (${skippedMods.length}) оказалась заблокирована системой или облаком и была пропущена.`,
         });
       }
-      setActiveTab('overview');
+      setActiveTab(targetTabAfterLoad);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : '';
       const friendlyMsg =
         rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('could not be read')
-          ? 'Браузер потерял доступ к файлам (возможно, папка открыта в игре/OneDrive или изменилась на диске). Закройте игру и выберите папку заново.'
+          ? 'Браузер потерял доступ к файлам. Попробуйте выбрать папку заново.'
           : rawMsg || 'Не удалось прочитать папку сборки.';
       setLoadNotice(friendlyMsg);
     } finally {
       setIsLoadingPack(false);
-    }
-  };
-
-  const handlePickDirectoryFs = async () => {
-    try {
-      const { packName, files, dirHandle: handle } = await readFilesFromDirectoryPicker();
-      await loadWorkspaceFiles(packName, files, 'fs_access', handle);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.toLowerCase().includes('abort')) return;
-      setLoadNotice(
-        'Прямой доступ к папке заблокирован политикой браузера или фрейма — выберите папку через проводник ниже.'
-      );
-      directoryInputRef.current?.click();
     }
   };
 
@@ -265,7 +296,7 @@ export default function App() {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) return;
     const { packName, files } = readFilesFromFileList(fileList);
-    await loadWorkspaceFiles(packName, files, 'directory_input', null);
+    await loadWorkspaceFiles(packName, files, 'directory_input');
     e.target.value = '';
   };
 
@@ -273,7 +304,7 @@ export default function App() {
     setIsLoadingPack(true);
     try {
       const { packName, files } = await createDemoModpackFiles(selectedPresetId);
-      await loadWorkspaceFiles(packName, files, 'demo', null);
+      await loadWorkspaceFiles(packName, files, 'demo');
     } finally {
       setIsLoadingPack(false);
     }
@@ -308,15 +339,8 @@ export default function App() {
       const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
       const safeName = env.packName.replace(/[^a-zA-Z0-9._-]+/g, '_');
       const fileName = `${safeName}-backup-${stamp}.zip`;
-      let destinationLabel = 'Скачано в браузере';
-
-      if (backupDest === 'subfolder' && dirHandle) {
-        destinationLabel = await saveBackupToDirectoryHandle(dirHandle, backupSubfolder, fileName, result.blob);
-      } else if (backupDest === 'custom_folder') {
-        destinationLabel = await saveBackupToPickedFolder(fileName, result.blob);
-      } else {
-        triggerBlobDownload(result.blob, fileName);
-      }
+      const destinationLabel = 'Скачано в браузере';
+      triggerBlobDownload(result.blob, fileName);
 
       const blobUrl = URL.createObjectURL(result.blob);
       const record: BackupRecord = {
@@ -564,10 +588,6 @@ export default function App() {
           computeSha1Hex(buf),
         ]);
 
-        if (env.accessMode === 'fs_access' && dirHandle) {
-          await replaceModInDirectoryHandle(dirHandle, mod.fileName, info.latestFileName, buf);
-        }
-
         const prevStaged = stagedItems.find(
           (s) => s.fileName.toLowerCase() === mod.fileName.toLowerCase()
         );
@@ -678,12 +698,6 @@ export default function App() {
     const deleteFileLower = new Set(deleteFileNames.map((fn) => fn.toLowerCase()));
 
     try {
-      if (env.accessMode === 'fs_access' && dirHandle) {
-        for (const fn of deleteFileNames) {
-          await removeModFromDirectoryHandle(dirHandle, fn);
-        }
-      }
-
       const nextMods = mods.filter((m) => !deleteIds.has(m.id));
       const nextFiles = removeModsFromPackFiles(packFiles, deleteFileNames);
       setMods(nextMods);
@@ -763,10 +777,6 @@ export default function App() {
           ? meta.modId
           : match.projectSlug || match.latestFileName.replace(/\.jar$/i, '');
       const existingOld = mods.find((m) => m.modId.toLowerCase() === resolvedModId.toLowerCase());
-
-      if (env.accessMode === 'fs_access' && dirHandle) {
-        await replaceModInDirectoryHandle(dirHandle, existingOld?.fileName ?? '', match.latestFileName, buf);
-      }
 
       if (existingOld) {
         replacedOldModIds.add(existingOld.modId.toLowerCase());
@@ -985,15 +995,6 @@ export default function App() {
           (m) => m.modId.toLowerCase() === modIdToReplace.toLowerCase()
         );
 
-        if (env.accessMode === 'fs_access' && dirHandle) {
-          await replaceModInDirectoryHandle(
-            dirHandle,
-            existingOld?.fileName ?? '',
-            match.latestFileName,
-            buf
-          );
-        }
-
         const prevStaged = existingOld
           ? stagedItems.find((s) => s.fileName.toLowerCase() === existingOld.fileName.toLowerCase())
           : undefined;
@@ -1154,10 +1155,6 @@ export default function App() {
       const resolvedModId =
         meta.modId !== 'unknown' ? meta.modId : fileName.replace(/\.jar$/i, '').toLowerCase();
       const existingOld = mods.find((m) => m.modId.toLowerCase() === resolvedModId.toLowerCase());
-
-      if (env.accessMode === 'fs_access' && dirHandle) {
-        await replaceModInDirectoryHandle(dirHandle, existingOld?.fileName ?? '', fileName, buf);
-      }
 
       const newEntry: UpdatedModEntry = {
         oldRelativePath: existingOld?.relativePath ?? '',
@@ -1365,15 +1362,6 @@ export default function App() {
                 (meta.modId !== 'unknown' ? meta.modId : match.projectSlug || '').toLowerCase()
             );
 
-        if (env.accessMode === 'fs_access' && dirHandle) {
-          await replaceModInDirectoryHandle(
-            dirHandle,
-            existingMod?.fileName ?? '',
-            match.latestFileName,
-            buf
-          );
-        }
-
         const prevStaged = existingMod
           ? stagedItems.find((s) => s.fileName.toLowerCase() === existingMod.fileName.toLowerCase())
           : undefined;
@@ -1522,7 +1510,519 @@ export default function App() {
     );
   };
 
+  // ===========================
+  // Create New Pack & Local Adders
+  // ===========================
+  const handlePackCreated = async (
+    bundle: PreparedLoaderBundle,
+    starterMods: File[],
+    starterRps: File[]
+  ) => {
+    const newFiles: VirtualPackFile[] = bundle.files.map((f) => {
+      const binStr = atob(f.base64);
+      const bytes = Uint8Array.from(binStr, (c) => c.charCodeAt(0));
+      return {
+        relativePath: f.relativePath,
+        size: bytes.byteLength,
+        cachedBytes: bytes,
+        getBytes: async () => bytes,
+      };
+    });
+
+    for (const modFile of starterMods) {
+      const bytes = new Uint8Array(await modFile.arrayBuffer());
+      newFiles.push({
+        relativePath: `mods/${modFile.name}`,
+        size: bytes.byteLength,
+        cachedBytes: bytes,
+        getBytes: async () => bytes,
+      });
+    }
+    for (const rpFile of starterRps) {
+      const bytes = new Uint8Array(await rpFile.arrayBuffer());
+      newFiles.push({
+        relativePath: `resourcepacks/${rpFile.name}`,
+        size: bytes.byteLength,
+        cachedBytes: bytes,
+        getBytes: async () => bytes,
+      });
+    }
+
+    await loadWorkspaceFiles(bundle.packName, newFiles, 'created', 'create');
+    setEnv((prev) =>
+      prev
+        ? {
+            ...prev,
+            mcVersion: bundle.mcVersion,
+            loader: bundle.loader,
+            loaderVersion: bundle.loaderVersion,
+            detectedFrom: `Создано в Kast-Pack (${bundle.loader} ${bundle.loaderVersion})`,
+          }
+        : prev
+    );
+    setStatusBanner({
+      type: 'success',
+      text: `Сборка «${bundle.packName}» (${bundle.mcVersion} · ${bundle.loader} ${bundle.loaderVersion}) создана. Все вкладки активны — добавляйте моды, ресурспаки и скачивайте готовый ZIP.`,
+    });
+  };
+
+  const handleAddLocalModFiles = async (fileList: File[]) => {
+    if (!env || fileList.length === 0) return;
+    const entries: UpdatedModEntry[] = [];
+    const addedMods: ParsedMod[] = [];
+    const staged: StagedArchiveItem[] = [];
+    for (const file of fileList) {
+      if (!file.name.toLowerCase().endsWith('.jar')) continue;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const [meta, sha1] = await Promise.all([parseJarMetadata(file.name, buf), computeSha1Hex(buf)]);
+      entries.push({ oldRelativePath: `mods/${file.name}`, newFileName: file.name, newBytes: buf });
+      staged.push({ fileName: file.name, kind: 'dependency', bytes: buf });
+      addedMods.push({
+        id: file.name,
+        fileName: file.name,
+        relativePath: `mods/${file.name}`,
+        modId: meta.modId !== 'unknown' ? meta.modId : file.name.replace(/\.jar$/i, '').toLowerCase(),
+        name: meta.name || file.name,
+        currentVersion: meta.version,
+        loader: meta.loader !== 'unknown' ? meta.loader : env.loader,
+        mcVersionHint: meta.mcVersionHint ?? env.mcVersion,
+        authors: meta.authors,
+        description: meta.description,
+        homepageUrl: meta.homepageUrl,
+        environment: meta.environment,
+        fileSize: buf.byteLength,
+        sha1,
+        dependencies: meta.dependencies,
+        embeddedMods: meta.embeddedMods,
+        selected: false,
+        updateStatus: 'pending',
+      });
+    }
+    if (addedMods.length === 0) return;
+    const addedIds = new Set(addedMods.map((m) => m.id.toLowerCase()));
+    const mergedMods = [...mods.filter((m) => !addedIds.has(m.id.toLowerCase())), ...addedMods].sort((a, b) =>
+      a.name.localeCompare(b.name, 'ru')
+    );
+    const nextFiles = mergeUpdatedPackFiles(packFiles, entries);
+    setPackFiles(nextFiles);
+    setMods(mergedMods);
+    setDependencyIssues(analyzeLocalDependencies(mergedMods));
+    appendStagedItems(staged);
+    syncEnvCounts(mergedMods, nextFiles);
+    setServerClassifications([]);
+    setStatusBanner({
+      type: 'success',
+      text: `Добавлено локальных модов: ${addedMods.length}.`,
+    });
+  };
+
+  // ===========================
+  // Resource Packs Handlers
+  // ===========================
+  const handleAddLocalResourcePacks = async (fileList: File[]) => {
+    if (!env || fileList.length === 0) return;
+    const updates: Array<{ oldRelativePath: string; newFileName: string; newBytes: Uint8Array }> = [];
+    const addedRps: ParsedResourcePack[] = [];
+    const newlyStaged: StagedResourcePackItem[] = [];
+    for (const file of fileList) {
+      if (!file.name.toLowerCase().endsWith('.zip')) continue;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const [meta, sha1] = await Promise.all([parseResourcePackArchive(file.name, buf), computeSha1Hex(buf)]);
+      updates.push({ oldRelativePath: `resourcepacks/${file.name}`, newFileName: file.name, newBytes: buf });
+      newlyStaged.push({ fileName: file.name, kind: 'install', bytes: buf });
+      addedRps.push({
+        id: file.name,
+        fileName: file.name,
+        relativePath: `resourcepacks/${file.name}`,
+        name: meta.name,
+        description: meta.description,
+        packFormat: meta.packFormat,
+        mcVersionHint: meta.mcVersionHint,
+        iconDataUrl: meta.iconDataUrl,
+        fileSize: buf.byteLength,
+        sha1,
+        selected: false,
+        updateStatus: 'pending',
+      });
+    }
+    if (addedRps.length === 0) return;
+    const addedIds = new Set(addedRps.map((p) => p.id.toLowerCase()));
+    const nextRps = [...resourcePacks.filter((p) => !addedIds.has(p.id.toLowerCase())), ...addedRps].sort((a, b) =>
+      a.name.localeCompare(b.name, 'ru')
+    );
+    const nextFiles = mergeUpdatedResourcePackFiles(packFiles, updates);
+    setPackFiles(nextFiles);
+    setResourcePacks(nextRps);
+    setStagedResourcePacks((prev) => {
+      const m = new Map(prev.map((s) => [s.fileName.toLowerCase(), s]));
+      for (const s of newlyStaged) m.set(s.fileName.toLowerCase(), s);
+      return Array.from(m.values());
+    });
+    syncEnvCounts(mods, nextFiles, nextRps);
+    setStatusBanner({
+      type: 'success',
+      text: `Добавлено ресурспаков: ${addedRps.length}.`,
+    });
+  };
+
+  const handleCheckResourcePackUpdates = async () => {
+    if (!env || resourcePacks.length === 0) return;
+    setIsCheckingRpUpdates(true);
+    setStatusBanner(null);
+    setResourcePacks((prev) => prev.map((p) => ({ ...p, updateStatus: 'checking', updateError: undefined })));
+    try {
+      const res = await fetch('/api/resourcepacks/check-updates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mcVersion: env.mcVersion,
+          packs: resourcePacks.map((p) => ({
+            id: p.id,
+            fileName: p.fileName,
+            name: p.name,
+            sha1: p.sha1,
+          })),
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        results: Record<
+          string,
+          {
+            status: 'update_available' | 'up_to_date' | 'not_found' | 'error';
+            match?: ResourcePackUpdateMatch;
+            installedDatePublished?: string;
+            installedProjectUrl?: string;
+            error?: string;
+          }
+        >;
+      };
+      const found = Object.values(data.results).filter((r) => r.status === 'update_available').length;
+      setResourcePacks((prev) =>
+        prev.map((p) => {
+          const item = data.results[p.id];
+          if (!item) return { ...p, updateStatus: 'not_found' };
+          return {
+            ...p,
+            updateStatus: item.status,
+            updateInfo: item.match,
+            installedDatePublished: item.installedDatePublished ?? p.installedDatePublished,
+            homepageUrl: p.homepageUrl ?? item.installedProjectUrl ?? item.match?.projectUrl,
+            updateError: item.error,
+            selected: item.status === 'update_available',
+          };
+        })
+      );
+      setStatusBanner({
+        type: 'success',
+        text:
+          found > 0
+            ? `Проверка ресурспаков завершена: найдено обновлений — ${found}.`
+            : 'Проверка ресурспаков завершена: все найденные пакеты актуальны.',
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Ошибка проверки обновлений ресурспаков.',
+      });
+    } finally {
+      setIsCheckingRpUpdates(false);
+    }
+  };
+
+  const handleInstallResourcePackMatch = async (match: ResourcePackUpdateMatch, replacePack?: ParsedResourcePack) => {
+    if (!env) return;
+    const fileName = match.latestFileName || `${match.projectTitle.replace(/[^a-zA-Z0-9._-]+/g, '_')}.zip`;
+    const dlRes = await fetch(
+      `/api/download-resourcepack?url=${encodeURIComponent(match.downloadUrl)}&filename=${encodeURIComponent(fileName)}`
+    );
+    if (!dlRes.ok) {
+      const errBody = (await dlRes.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(errBody?.error || `HTTP ${dlRes.status}`);
+    }
+    const buf = new Uint8Array(await dlRes.arrayBuffer());
+    const [meta, sha1] = await Promise.all([parseResourcePackArchive(fileName, buf), computeSha1Hex(buf)]);
+    const newPack: ParsedResourcePack = {
+      id: fileName,
+      fileName,
+      relativePath: `resourcepacks/${fileName}`,
+      name: meta.name || match.projectTitle,
+      description: meta.description,
+      packFormat: meta.packFormat,
+      mcVersionHint: meta.mcVersionHint ?? env.mcVersion,
+      iconDataUrl: meta.iconDataUrl,
+      installedDatePublished: match.datePublished,
+      homepageUrl: match.projectUrl,
+      fileSize: buf.byteLength,
+      sha1,
+      selected: false,
+      updateStatus: replacePack ? 'updated' : 'up_to_date',
+      updateInfo: match,
+    };
+    const nextFiles = mergeUpdatedResourcePackFiles(packFiles, [
+      { oldRelativePath: replacePack?.relativePath ?? '', newFileName: fileName, newBytes: buf },
+    ]);
+    const nextRps = [
+      ...resourcePacks.filter((p) => p.id !== replacePack?.id && p.id.toLowerCase() !== fileName.toLowerCase()),
+      newPack,
+    ].sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+    setPackFiles(nextFiles);
+    setResourcePacks(nextRps);
+    setStagedResourcePacks((prev) => {
+      const m = new Map(prev.map((s) => [s.fileName.toLowerCase(), s]));
+      if (replacePack) m.delete(replacePack.fileName.toLowerCase());
+      m.set(fileName.toLowerCase(), { fileName, kind: replacePack ? 'update' : 'install', bytes: buf });
+      return Array.from(m.values());
+    });
+    syncEnvCounts(mods, nextFiles, nextRps);
+  };
+
+  const handleApplySelectedRpUpdates = async () => {
+    const targets = resourcePacks.filter((p) => p.selected && p.updateStatus === 'update_available' && p.updateInfo);
+    if (targets.length === 0) return;
+    setIsApplyingRpUpdates(true);
+    setStatusBanner(null);
+    let okCount = 0;
+    let failCount = 0;
+    for (const rp of targets) {
+      try {
+        await handleInstallResourcePackMatch(rp.updateInfo!, rp);
+        okCount++;
+      } catch {
+        failCount++;
+      }
+    }
+    setIsApplyingRpUpdates(false);
+    setStatusBanner({
+      type: okCount > 0 ? 'success' : 'error',
+      text:
+        okCount > 0
+          ? `Обновлено ресурспаков: ${okCount}${failCount ? ` (ошибок: ${failCount})` : ''}.`
+          : 'Не удалось обновить выбранные ресурспаки.',
+    });
+  };
+
+  const handleConfirmDeleteRp = () => {
+    const target = resourcePacks.find((p) => p.id === pendingDeleteRpId);
+    if (!target) return;
+    setIsDeletingRp(true);
+    const nextRps = resourcePacks.filter((p) => p.id !== target.id);
+    const nextFiles = removeResourcePacksFromPackFiles(packFiles, [target.relativePath]);
+    setResourcePacks(nextRps);
+    setPackFiles(nextFiles);
+    setStagedResourcePacks((prev) => prev.filter((s) => s.fileName.toLowerCase() !== target.fileName.toLowerCase()));
+    syncEnvCounts(mods, nextFiles, nextRps);
+    setIsDeletingRp(false);
+    setPendingDeleteRpId(null);
+    setStatusBanner({
+      type: 'success',
+      text: `Ресурспак «${target.name}» удалён и исключён из будущих архивов.`,
+    });
+  };
+
+  const handleDownloadFullResourcePacks = async () => {
+    if (!env || resourcePacks.length === 0) return;
+    setIsPackingResourcePacks(true);
+    try {
+      const { blob, fileCount } = await buildResourcePacksZipArchive(packFiles);
+      const safeName = env.packName.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      triggerBlobDownload(blob, `${safeName}-resourcepacks.zip`);
+      setStatusBanner({ type: 'success', text: `Архив ресурспаков (${fileCount} шт.) скачан.` });
+    } catch (err) {
+      setStatusBanner({ type: 'error', text: err instanceof Error ? err.message : 'Ошибка сборки ZIP.' });
+    } finally {
+      setIsPackingResourcePacks(false);
+    }
+  };
+
+  const handleDownloadStagedResourcePacks = async () => {
+    if (!env || stagedResourcePacks.length === 0) return;
+    setIsPackingResourcePacks(true);
+    try {
+      const vFiles: VirtualPackFile[] = stagedResourcePacks.map((s) => ({
+        relativePath: `resourcepacks/${s.fileName}`,
+        size: s.bytes.byteLength,
+        cachedBytes: s.bytes,
+        getBytes: async () => s.bytes,
+      }));
+      const { blob, fileCount } = await buildResourcePacksZipArchive(vFiles);
+      const safeName = env.packName.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      triggerBlobDownload(blob, `${safeName}-new-resourcepacks.zip`);
+      setStatusBanner({ type: 'success', text: `Архив новых ресурспаков (${fileCount} шт.) скачан.` });
+    } catch (err) {
+      setStatusBanner({ type: 'error', text: err instanceof Error ? err.message : 'Ошибка сборки ZIP.' });
+    } finally {
+      setIsPackingResourcePacks(false);
+    }
+  };
+
+  const handleWebSearchResourcePacks = async (queryOverride?: string) => {
+    if (!env) return;
+    const q = (queryOverride ?? rpWebSearchQuery).trim();
+    if (!q) return;
+    if (queryOverride !== undefined) setRpWebSearchQuery(queryOverride);
+    setIsRpWebSearching(true);
+    setRpWebSearchNote(null);
+    try {
+      const res = await fetch('/api/resourcepacks/web-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q, mcVersion: env.mcVersion }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        results?: WebResourcePackSearchResult[];
+        externalSearchLinks?: ExternalSearchLink[];
+        parsedSiteNote?: string;
+      };
+      setRpWebSearchResults(data.results ?? []);
+      setRpWebSearchExternalLinks(data.externalSearchLinks ?? []);
+      setRpWebSearchNote(data.parsedSiteNote ?? null);
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Ошибка поиска ресурспаков.',
+      });
+    } finally {
+      setIsRpWebSearching(false);
+    }
+  };
+
+  const handleInspectRpInstall = async (query: string, url: string): Promise<ResourcePackInstallInspection> => {
+    if (!env) throw new Error('Сначала выберите или создайте сборку.');
+    const res = await fetch('/api/resourcepacks/inspect-install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, url, mcVersion: env.mcVersion }),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(errBody?.error || `HTTP ${res.status}`);
+    }
+    return (await res.json()) as ResourcePackInstallInspection;
+  };
+
+  const handleInstallWebResourcePack = async (item: WebResourcePackSearchResult) => {
+    if (!item.downloadUrl) return;
+    setInstallingWebRpId(item.id);
+    setStatusBanner(null);
+    try {
+      await handleInstallResourcePackMatch({
+        source: item.source === 'curseforge' ? 'curseforge' : item.source === 'modrinth' ? 'modrinth' : 'unknown',
+        projectId: item.id,
+        projectTitle: item.title,
+        projectUrl: item.projectUrl,
+        iconUrl: item.iconUrl,
+        latestVersionNumber: item.versionNumber || 'latest',
+        latestVersionId: item.id,
+        latestFileName: item.fileName || `${item.title.replace(/[^a-zA-Z0-9._-]+/g, '_')}.zip`,
+        latestFileSize: item.fileSize || 0,
+        downloadUrl: item.downloadUrl,
+        datePublished: item.datePublished || new Date().toISOString(),
+        gameVersions: item.gameVersions ?? [],
+        matchedBy: 'name_search',
+      });
+      setStatusBanner({
+        type: 'success',
+        text: `Ресурспак «${item.title}» добавлен в сборку.`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Не удалось скачать ресурспак.',
+      });
+    } finally {
+      setInstallingWebRpId(null);
+    }
+  };
+
+  // ===========================
+  // Server Pack Handlers
+  // ===========================
+  const handleClassifyServerMods = async () => {
+    if (!env || mods.length === 0) return;
+    setIsClassifyingServer(true);
+    setStatusBanner(null);
+    try {
+      const res = await fetch('/api/serverpack/classify-mods', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mcVersion: env.mcVersion,
+          loader: env.loader === 'unknown' ? 'neoforge' : env.loader,
+          mods: mods.map((m) => ({
+            id: m.id,
+            fileName: m.fileName,
+            modId: m.modId,
+            name: m.name,
+            currentVersion: m.currentVersion,
+            fileSize: m.fileSize,
+            sha1: m.sha1,
+            environment: m.environment,
+            homepageUrl: m.homepageUrl,
+          })),
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { classifications?: ServerModClassification[] };
+      const list = Array.isArray(data.classifications) ? data.classifications : [];
+      setServerClassifications(list);
+      const clientCount = list.filter((c) => c.side === 'client_only').length;
+      const keepCount = list.filter((c) => c.include).length;
+      setStatusBanner({
+        type: 'success',
+        text: `Анализ завершён: для сервера выбрано ${keepCount} модов, автоматически исключено клиентских — ${clientCount}. Проверьте список и нажмите «Да, собрать серверный ZIP».`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Ошибка проверки стороны модов.',
+      });
+    } finally {
+      setIsClassifyingServer(false);
+    }
+  };
+
+  const handleBuildServerZip = async () => {
+    if (!env || serverClassifications.length === 0) return;
+    setIsBuildingServerZip(true);
+    setServerBuildProgress(0);
+    setServerBuildCurrentFile('Подготовка серверной сборки...');
+    setStatusBanner(null);
+    try {
+      const { blob, fileCount } = await buildServerPackZipArchive({
+        packName: env.packName,
+        mcVersion: env.mcVersion,
+        loader: env.loader,
+        loaderVersion: env.loaderVersion,
+        files: packFiles,
+        classifications: serverClassifications,
+        includeConfig: serverIncludeConfig,
+        includeScripts: serverIncludeScripts,
+        onProgress: (pct, f) => {
+          setServerBuildProgress(pct);
+          setServerBuildCurrentFile(f);
+        },
+      });
+      const safeName = env.packName.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const archiveName = `${safeName}-server-${env.mcVersion}.zip`;
+      triggerBlobDownload(blob, archiveName);
+      setStatusBanner({
+        type: 'success',
+        text: `Серверная сборка ${archiveName} собрана (${fileCount} файлов + SERVER_README.txt и start-server.bat).`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Не удалось собрать серверный ZIP-архив.',
+      });
+    } finally {
+      setIsBuildingServerZip(false);
+    }
+  };
+
   const updatesCount = mods.filter((m) => m.updateStatus === 'update_available').length;
+  const rpUpdatesCount = resourcePacks.filter((p) => p.updateStatus === 'update_available').length;
   const totalIssuesCount = dependencyIssues.length + dateWarnings.length;
 
   const handleSelectTab = (tab: ActiveTab) => {
@@ -1546,10 +2046,12 @@ export default function App() {
         onSelectTab={handleSelectTab}
         env={env}
         modsCount={mods.length}
+        resourcePacksCount={resourcePacks.length}
+        resourcePackUpdatesCount={rpUpdatesCount}
         updatesCount={updatesCount}
         issuesCount={totalIssuesCount}
         migrationReadyCount={migrationSummary?.readyCount ?? 0}
-        stagedCount={stagedSummary.totalStagedCount}
+        stagedCount={stagedSummary.totalStagedCount + stagedResourcePacks.length}
         backupsCount={backups.length}
         curseforgeConfigured={curseforgeConfigured}
       />
@@ -1559,7 +2061,7 @@ export default function App() {
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              aria-label="Открыть меню навигации"
+              aria-label={t('header.openMenu')}
               onClick={() => setMobileMenuOpen((v) => !v)}
               className="lg:hidden rounded-lg p-1.5 text-slate-300 hover:bg-slate-800"
             >
@@ -1570,10 +2072,10 @@ export default function App() {
               <span className="font-display font-semibold text-slate-100 whitespace-nowrap">Kast-Pack</span>
             </div>
             <div className="hidden lg:flex items-center gap-2 text-sm text-slate-400 truncate">
-              <span>Сборки</span>
+              <span>{t('header.breadcrumbRoot')}</span>
               <span aria-hidden="true">/</span>
               <span className="text-slate-100 font-medium truncate">
-                {env ? env.packName : 'Выбор папки'}
+                {env ? env.packName : t('header.chooseFolderCrumb')}
               </span>
             </div>
           </div>
@@ -1581,27 +2083,30 @@ export default function App() {
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
-              onClick={supportsFsAccess ? handlePickDirectoryFs : handlePickDirectoryInput}
+              onClick={handlePickDirectoryInput}
               className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800/70 px-3.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             >
               <FolderOpen className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-              {env ? 'Сменить папку' : 'Выбрать папку'}
+              {env ? t('header.changeFolder') : t('header.pickFolder')}
             </button>
           </div>
         </header>
 
         {mobileMenuOpen && (
           <nav
-            aria-label="Мобильная навигация"
+            aria-label={t('nav.mobileAria')}
             className="lg:hidden border-b border-slate-800 bg-[#0F141B] px-4 py-2 flex flex-wrap gap-1.5"
           >
             {(
               [
-                { id: 'overview', label: 'Обзор и бэкап' },
-                { id: 'mods', label: `Моды (${mods.length})` },
-                { id: 'migration', label: 'Перенос сборки' },
-                { id: 'backups', label: `Бэкапы (${backups.length})` },
-                { id: 'script', label: 'Скрипт' },
+                { id: 'overview', label: t('nav.overviewShort') },
+                { id: 'create', label: t('nav.create') },
+                { id: 'mods', label: `${t('nav.mods')} (${mods.length})` },
+                { id: 'resourcepacks', label: `${t('nav.resourcepacks')} (${resourcePacks.length})` },
+                { id: 'serverpack', label: t('nav.serverpackShort') },
+                { id: 'migration', label: t('nav.migrationShort') },
+                { id: 'backups', label: `${t('nav.backupsShort')} (${backups.length})` },
+                { id: 'settings', label: t('nav.settings') },
               ] as const
             ).map((item) => (
               <button
@@ -1633,27 +2138,35 @@ export default function App() {
               <span>{statusBanner.text}</span>
               <button
                 type="button"
-                aria-label="Скрыть уведомление"
+                aria-label={t('common.hideNotice')}
                 onClick={() => setStatusBanner(null)}
                 className="text-xs opacity-75 hover:opacity-100 shrink-0"
               >
-                Закрыть
+                {t('common.close')}
               </button>
             </div>
           )}
 
-          {activeTab === 'script' ? (
-            <LocalScriptPanel env={env} />
+          {activeTab === 'settings' ? (
+            <SettingsPanel />
+          ) : activeTab === 'create' ? (
+            <CreatePackPanel
+              availableMcVersions={mergedMcVersions}
+              onPackCreated={handlePackCreated}
+              onGoToMods={() => handleSelectTab('mods')}
+              onGoToResourcePacks={() => handleSelectTab('resourcepacks')}
+              onDownloadFullPackZip={handleCreateBackup}
+              isPackingFullPack={isBackingUp}
+            />
           ) : !env ? (
             <EmptyPackState
               selectedPresetId={selectedPresetId}
               onChangePreset={setSelectedPresetId}
-              onPickDirectoryFs={handlePickDirectoryFs}
               onPickDirectoryInput={handlePickDirectoryInput}
+              onOpenCreatePack={() => handleSelectTab('create')}
               onLoadDemo={handleLoadDemo}
               isLoading={isLoadingPack}
               loadNotice={loadNotice}
-              supportsFsAccess={supportsFsAccess}
             />
           ) : activeTab === 'overview' ? (
             <OverviewBackupPanel
@@ -1661,10 +2174,6 @@ export default function App() {
               mods={mods}
               availableMcVersions={mergedMcVersions}
               onOverrideEnv={handleOverrideEnv}
-              backupDest={backupDest}
-              onChangeBackupDest={setBackupDest}
-              backupSubfolder={backupSubfolder}
-              onChangeBackupSubfolder={setBackupSubfolder}
               onCreateBackup={handleCreateBackup}
               isBackingUp={isBackingUp}
               backupProgress={backupProgress}
@@ -1675,10 +2184,11 @@ export default function App() {
                   handleCheckUpdates();
                 }
               }}
+              onGoToResourcePacks={() => handleSelectTab('resourcepacks')}
+              onGoToServerPack={() => handleSelectTab('serverpack')}
               onGoToMigration={() => setActiveTab('migration')}
               onExportCsv={handleExportCsv}
               onExportMarkdown={handleExportMarkdown}
-              supportsFsAccess={supportsFsAccess}
               stagedSummary={stagedSummary}
               isPackingFullMods={isPackingFullMods}
               onDownloadFullModsFolder={handleDownloadFullModsFolder}
@@ -1704,6 +2214,7 @@ export default function App() {
               onDownloadSingleMod={handleDownloadSingleMod}
               onRequestDeleteMod={setPendingDeleteModId}
               onOpenInstallModal={() => setIsInstallModalOpen(true)}
+              onAddLocalModFiles={handleAddLocalModFiles}
               isResolvingDeps={isResolvingDeps}
               isInstallingDeps={isInstallingDeps}
               installDepsProgress={installDepsProgress}
@@ -1722,6 +2233,101 @@ export default function App() {
               onExportCsv={handleExportCsv}
               onExportMarkdown={handleExportMarkdown}
               onExportJson={handleExportJson}
+            />
+          ) : activeTab === 'resourcepacks' ? (
+            <ResourcePacksPanel
+              env={env}
+              packs={resourcePacks}
+              stagedPacks={stagedResourcePacks}
+              isChecking={isCheckingRpUpdates}
+              isApplying={isApplyingRpUpdates}
+              isPacking={isPackingResourcePacks}
+              onCheckUpdates={handleCheckResourcePackUpdates}
+              onToggleSelect={(id) =>
+                setResourcePacks((prev) => prev.map((p) => (p.id === id ? { ...p, selected: !p.selected } : p)))
+              }
+              onSelectAllUpdates={(checked) =>
+                setResourcePacks((prev) =>
+                  prev.map((p) => (p.updateStatus === 'update_available' ? { ...p, selected: checked } : p))
+                )
+              }
+              onApplySelectedUpdates={handleApplySelectedRpUpdates}
+              onDownloadSingle={(rp) => {
+                if (!rp.updateInfo?.downloadUrl) return;
+                const url = `/api/download-resourcepack?url=${encodeURIComponent(
+                  rp.updateInfo.downloadUrl
+                )}&filename=${encodeURIComponent(rp.updateInfo.latestFileName)}`;
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = rp.updateInfo.latestFileName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+              }}
+              onDownloadFullArchive={handleDownloadFullResourcePacks}
+              onDownloadStagedArchive={handleDownloadStagedResourcePacks}
+              onRequestDelete={setPendingDeleteRpId}
+              onOpenInstallModal={() => setIsRpInstallModalOpen(true)}
+              onAddLocalFiles={handleAddLocalResourcePacks}
+              webSearchQuery={rpWebSearchQuery}
+              onChangeWebSearchQuery={setRpWebSearchQuery}
+              onWebSearch={handleWebSearchResourcePacks}
+              isWebSearching={isRpWebSearching}
+              webSearchResults={rpWebSearchResults}
+              webSearchExternalLinks={rpWebSearchExternalLinks}
+              webSearchNote={rpWebSearchNote}
+              installingWebId={installingWebRpId}
+              onInstallWebPack={handleInstallWebResourcePack}
+              onExportCsv={() =>
+                triggerTextDownload(
+                  exportResourcePacksToCsv(resourcePacks),
+                  `${env.packName}-resourcepacks.csv`,
+                  'text/csv;charset=utf-8'
+                )
+              }
+              onExportMarkdown={() =>
+                triggerTextDownload(
+                  exportResourcePacksToMarkdown(resourcePacks, env),
+                  `${env.packName}-resourcepacks.md`,
+                  'text/markdown;charset=utf-8'
+                )
+              }
+              onExportJson={() =>
+                triggerTextDownload(
+                  JSON.stringify({ environment: env, resourcePacks }, null, 2),
+                  `${env.packName}-resourcepacks.json`,
+                  'application/json;charset=utf-8'
+                )
+              }
+            />
+          ) : activeTab === 'serverpack' ? (
+            <ServerPackPanel
+              env={env}
+              modsCount={mods.length}
+              classifications={serverClassifications}
+              isClassifying={isClassifyingServer}
+              isBuildingZip={isBuildingServerZip}
+              buildProgress={serverBuildProgress}
+              buildCurrentFile={serverBuildCurrentFile}
+              includeConfig={serverIncludeConfig}
+              includeScripts={serverIncludeScripts}
+              onToggleIncludeConfig={setServerIncludeConfig}
+              onToggleIncludeScripts={setServerIncludeScripts}
+              onClassifyMods={handleClassifyServerMods}
+              onToggleModInclude={(id) =>
+                setServerClassifications((prev) =>
+                  prev.map((c) => (c.id === id ? { ...c, include: !c.include } : c))
+                )
+              }
+              onSelectCategory={(mode) =>
+                setServerClassifications((prev) =>
+                  prev.map((c) => ({
+                    ...c,
+                    include: mode === 'all' ? true : mode === 'none' ? false : c.side !== 'client_only',
+                  }))
+                )
+              }
+              onBuildServerZip={handleBuildServerZip}
             />
           ) : activeTab === 'migration' ? (
             <MigrationPanel
@@ -1768,14 +2374,38 @@ export default function App() {
         onConfirm={handleConfirmDeleteMod}
       />
 
+      <ResourcePackDeleteModal
+        pack={resourcePacks.find((p) => p.id === pendingDeleteRpId) ?? null}
+        isDeleting={isDeletingRp}
+        onCancel={() => {
+          if (!isDeletingRp) setPendingDeleteRpId(null);
+        }}
+        onConfirm={handleConfirmDeleteRp}
+      />
+
       {env && (
-        <ModInstallModal
-          open={isInstallModalOpen}
-          env={env}
-          onClose={() => setIsInstallModalOpen(false)}
-          onInspect={handleInspectModInstall}
-          onConfirmInstall={handleConfirmModInstall}
-        />
+        <>
+          <ModInstallModal
+            open={isInstallModalOpen}
+            env={env}
+            onClose={() => setIsInstallModalOpen(false)}
+            onInspect={handleInspectModInstall}
+            onConfirmInstall={handleConfirmModInstall}
+          />
+          <ResourcePackInstallModal
+            open={isRpInstallModalOpen}
+            env={env}
+            onClose={() => setIsRpInstallModalOpen(false)}
+            onInspect={handleInspectRpInstall}
+            onConfirmInstall={async (match) => {
+              await handleInstallResourcePackMatch(match);
+              setStatusBanner({
+                type: 'success',
+                text: `Ресурспак «${match.projectTitle}» скачан и добавлен в сборку.`,
+              });
+            }}
+          />
+        </>
       )}
     </div>
   );

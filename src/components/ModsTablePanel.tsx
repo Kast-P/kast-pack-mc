@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -18,6 +18,7 @@ import {
   Search,
   ShieldAlert,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type {
   DateCompatibilityWarning,
@@ -54,6 +55,7 @@ interface ModsTablePanelProps {
   onDownloadSingleMod: (mod: ParsedMod) => void;
   onRequestDeleteMod: (id: string) => void;
   onOpenInstallModal: () => void;
+  onAddLocalModFiles: (files: File[]) => void;
   isResolvingDeps: boolean;
   isInstallingDeps: boolean;
   installDepsProgress: { done: number; total: number } | null;
@@ -145,6 +147,7 @@ export function ModsTablePanel({
   onDownloadSingleMod,
   onRequestDeleteMod,
   onOpenInstallModal,
+  onAddLocalModFiles,
   isResolvingDeps,
   isInstallingDeps,
   installDepsProgress,
@@ -167,6 +170,7 @@ export function ModsTablePanel({
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [webSourceFilter, setWebSourceFilter] = useState<'all' | 'curseforge' | 'modrinth' | 'github' | 'other'>('all');
+  const localModInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setWebSourceFilter('all');
@@ -254,6 +258,18 @@ export function ModsTablePanel({
 
   return (
     <div className="space-y-6">
+      <input
+        ref={localModInputRef}
+        type="file"
+        accept=".jar"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const list = e.target.files ? Array.from(e.target.files) : [];
+          if (list.length > 0) onAddLocalModFiles(list);
+          e.target.value = '';
+        }}
+      />
       {/* Header & Unified Primary Controls */}
       <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4 pb-5 border-b border-slate-800/80">
         <div className="space-y-1">
@@ -292,6 +308,15 @@ export function ModsTablePanel({
             {isResolvingDeps
               ? 'Поиск зависимостей...'
               : `Проверить зависимости (${dependencyIssues.length})`}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => localModInputRef.current?.click()}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-sm font-medium text-slate-100 hover:bg-slate-700 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+          >
+            <Upload className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
+            Добавить .jar с ПК
           </button>
 
           <button

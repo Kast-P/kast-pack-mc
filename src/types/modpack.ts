@@ -85,6 +85,7 @@ export interface ParsedMod {
   authors: string[];
   description?: string;
   homepageUrl?: string;
+  environment?: string;
   installedDatePublished?: string;
   fileSize: number;
   sha1: string;
@@ -345,3 +346,32 @@ export interface StagedResourcePackItem {
   kind: 'update' | 'install';
   bytes: Uint8Array;
 }
+
+export type ModSideCategory = 'both' | 'server_only' | 'client_only' | 'unknown';
+
+export interface ServerModClassification {
+  id: string;
+  fileName: string;
+  modId: string;
+  name: string;
+  currentVersion: string;
+  fileSize: number;
+  side: ModSideCategory;
+  include: boolean;
+  source: 'modrinth' | 'curseforge' | 'github' | 'manifest' | 'known_list' | 'unknown';
+  reason: string;
+  projectUrl?: string;
+  clientSideRaw?: string;
+  serverSideRaw?: string;
+}
+
+export interface ServerPackSummary {
+  total: number;
+  serverReady: number;
+  serverOnly: number;
+  clientOnly: number;
+  unknown: number;
+  selectedForServer: number;
+  selectedBytes: number;
+}
+

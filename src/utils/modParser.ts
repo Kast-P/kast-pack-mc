@@ -36,6 +36,7 @@ export interface JarMetadataResult {
   authors: string[];
   description?: string;
   homepageUrl?: string;
+  environment?: string;
   dependencies: ModDependencyRule[];
   embeddedMods: EmbeddedModInfo[];
 }
@@ -275,6 +276,7 @@ async function parseJarMetadataInternal(
         authors,
         description: typeof parsed.description === 'string' ? parsed.description : undefined,
         homepageUrl,
+        environment: typeof parsed.environment === 'string' ? parsed.environment.trim() : undefined,
         dependencies,
         embeddedMods,
       };

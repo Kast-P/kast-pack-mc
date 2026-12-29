@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'path';
+import JSZip from 'jszip';
 import {
   isUpdateAvailable,
   normalizeVersionCore,
@@ -11,6 +12,7 @@ import {
 import {
   buildCurseForgeCdnUrl,
   buildExternalSearchLinks,
+  buildResourcePackSearchLinks,
   compactNormalize,
   isRelevantWebHit,
   isSafePublicHttpsUrl,
@@ -22,15 +24,38 @@ import {
   mergeMcVersionLists,
   summarizeMigrationResults,
 } from './src/utils/migrationLogic.ts';
+import {
+  buildInstanceCfg,
+  buildLoaderInstallBat,
+  buildLoaderInstallSh,
+  buildMmcPackJson,
+  filterForgeVersionsForMc,
+  filterNeoForgeVersionsForMc,
+  sanitizePackName,
+} from './src/utils/loaderHelpers.ts';
+import {
+  classifyModSideFromCurseForge,
+  classifyModSideFromKnownList,
+  classifyModSideFromManifest,
+  classifyModSideFromModrinth,
+  classifyModSideFromTextHint,
+} from './src/utils/serverPackLogic.ts';
 import type {
   DependencyIssueKind,
   InstallDependencyPlanItem,
   InstallInspectionResult,
+  LoaderVersionOption,
   MigrationDependencyCheck,
   MigrationModResult,
   ModLoader,
   ModUpdateMatch,
+  PreparedLoaderBundle,
+  PreparedLoaderFile,
+  ResourcePackInstallInspection,
+  ResourcePackUpdateMatch,
+  ServerModClassification,
   WebModSearchResult,
+  WebResourcePackSearchResult,
 } from './src/types/modpack.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -52,6 +77,368 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
 ]);
+
+const MOD_LOADER_HOST_ALLOWLIST = new Set([
+  'maven.neoforged.net',
+  'maven.minecraftforge.net',
+  'files.minecraftforge.net',
+  'meta.fabricmc.net',
+  'maven.fabricmc.net',
+  'meta.quiltmc.org',
+  'maven.quiltmc.org',
+]);
+
+const CFWIDGET_TEXTURE_API = 'https://api.cfwidget.com/minecraft/texture-packs';
+
+const ALLOWED_IMAGE_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+]);
+
+async function fetchWithSafeRedirects(
+  rawUrl: string,
+  options: {
+    headers?: Record<string, string>;
+    allowedHosts?: Set<string>;
+    timeoutMs?: number;
+    maxHops?: number;
+  } = {}
+): Promise<Response> {
+  let currentUrl = rawUrl;
+  const maxHops = options.maxHops ?? 4;
+  for (let hop = 0; hop <= maxHops; hop++) {
+    if (!isSafePublicHttpsUrl(currentUrl)) {
+      throw new Error('Небезопасный адрес заблокирован');
+    }
+    const parsed = new URL(currentUrl);
+    if (options.allowedHosts && !options.allowedHosts.has(parsed.hostname)) {
+      throw new Error(`Хост ${parsed.hostname} не входит в список разрешённых`);
+    }
+    const resp = await fetch(currentUrl, {
+      headers: options.headers ?? { 'User-Agent': USER_AGENT },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(options.timeoutMs ?? 20000),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) return resp;
+      currentUrl = new URL(loc, currentUrl).toString();
+      continue;
+    }
+    return resp;
+  }
+  throw new Error('Слишком много перенаправлений');
+}
+
+function pickPrimaryZipFile(version: ModrinthVersion): ModrinthVersionFile | undefined {
+  const zips = version.files.filter((f) => f.filename.toLowerCase().endsWith('.zip'));
+  return zips.find((f) => f.primary) ?? zips[0] ?? version.files.find((f) => f.primary) ?? version.files[0];
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function fetchLoaderVersionsForMc(
+  mcVersion: string,
+  loader: Exclude<ModLoader, 'unknown'>
+): Promise<{ versions: LoaderVersionOption[]; sourceUrl: string }> {
+  if (loader === 'neoforge') {
+    const sourceUrl = 'https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge';
+    const resp = await fetchWithSafeRedirects(sourceUrl, { allowedHosts: MOD_LOADER_HOST_ALLOWLIST, timeoutMs: 12000 });
+    if (!resp.ok) throw new Error(`NeoForged Maven вернул HTTP ${resp.status}`);
+    const data = (await resp.json()) as { versions?: string[] };
+    const versions = filterNeoForgeVersionsForMc(Array.isArray(data.versions) ? data.versions : [], mcVersion, 40);
+    return { versions, sourceUrl };
+  }
+
+  if (loader === 'forge') {
+    const promosUrl = 'https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json';
+    const mavenUrl = 'https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml';
+    const [promosResp, mavenResp] = await Promise.all([
+      fetchWithSafeRedirects(promosUrl, { allowedHosts: MOD_LOADER_HOST_ALLOWLIST, timeoutMs: 12000 }).catch(() => null),
+      fetchWithSafeRedirects(mavenUrl, { allowedHosts: MOD_LOADER_HOST_ALLOWLIST, timeoutMs: 12000 }).catch(() => null),
+    ]);
+    const promos: Record<string, string> =
+      promosResp && promosResp.ok ? (((await promosResp.json()) as { promos?: Record<string, string> }).promos ?? {}) : {};
+    const xml = mavenResp && mavenResp.ok ? await mavenResp.text() : '';
+    const allMavenVersions = Array.from(xml.matchAll(/<version>([^<]+)<\/version>/g)).map((m) => m[1].trim());
+    const versions = filterForgeVersionsForMc(allMavenVersions, promos, mcVersion, 40);
+    return { versions, sourceUrl: promosUrl };
+  }
+
+  if (loader === 'fabric') {
+    const sourceUrl = `https://meta.fabricmc.net/v2/versions/loader/${encodeURIComponent(mcVersion)}`;
+    const installerUrlMeta = 'https://meta.fabricmc.net/v2/versions/installer';
+    const [resp, instResp] = await Promise.all([
+      fetchWithSafeRedirects(sourceUrl, { allowedHosts: MOD_LOADER_HOST_ALLOWLIST, timeoutMs: 12000 }),
+      fetchWithSafeRedirects(installerUrlMeta, { allowedHosts: MOD_LOADER_HOST_ALLOWLIST, timeoutMs: 12000 }).catch(() => null),
+    ]);
+    if (!resp.ok) throw new Error(`Fabric Meta вернул HTTP ${resp.status}`);
+    const list = (await resp.json()) as Array<{ loader?: { version?: string; stable?: boolean } }>;
+    const installers =
+      instResp && instResp.ok
+        ? ((await instResp.json()) as Array<{ url?: string; version?: string; stable?: boolean }>)
+        : [];
+    const latestInstaller = installers.find((i) => i.stable && i.url) ?? installers.find((i) => i.url);
+    const instVer = latestInstaller?.version ?? '1.0.1';
+    const instJarUrl =
+      latestInstaller?.url ??
+      `https://maven.fabricmc.net/net/fabricmc/fabric-installer/${encodeURIComponent(instVer)}/fabric-installer-${encodeURIComponent(instVer)}.jar`;
+
+    const firstStableIdx = list.findIndex((item) => Boolean(item.loader?.stable));
+    const versions: LoaderVersionOption[] = list.slice(0, 40).map((item, idx) => {
+      const ver = item.loader?.version ?? '';
+      const stable = Boolean(item.loader?.stable);
+      return {
+        version: ver,
+        mcVersion,
+        loader: 'fabric',
+        stable,
+        tag: idx === firstStableIdx ? 'recommended' : idx === 0 ? 'latest' : stable ? 'stable' : 'beta',
+        installerUrl: instJarUrl,
+        installerFileName: `fabric-installer-${instVer}.jar`,
+        profileJsonUrl: `https://meta.fabricmc.net/v2/versions/loader/${encodeURIComponent(mcVersion)}/${encodeURIComponent(ver)}/profile/json`,
+        sourceLabel: 'meta.fabricmc.net',
+      };
+    });
+    return { versions: versions.filter((v) => Boolean(v.version)), sourceUrl };
+  }
+
+  // Quilt
+  const sourceUrl = `https://meta.quiltmc.org/v3/versions/loader/${encodeURIComponent(mcVersion)}`;
+  const installerUrlMeta = 'https://meta.quiltmc.org/v3/versions/installer';
+  const [resp, instResp] = await Promise.all([
+    fetchWithSafeRedirects(sourceUrl, { allowedHosts: MOD_LOADER_HOST_ALLOWLIST, timeoutMs: 12000 }),
+    fetchWithSafeRedirects(installerUrlMeta, { allowedHosts: MOD_LOADER_HOST_ALLOWLIST, timeoutMs: 12000 }).catch(() => null),
+  ]);
+  if (!resp.ok) throw new Error(`Quilt Meta вернул HTTP ${resp.status}`);
+  const list = (await resp.json()) as Array<{ loader?: { version?: string; stable?: boolean } }>;
+  const installers =
+    instResp && instResp.ok
+      ? ((await instResp.json()) as Array<{ url?: string; version?: string; stable?: boolean }>)
+      : [];
+  const latestInstaller = installers.find((i) => i.url) ?? null;
+  const instVer = latestInstaller?.version ?? '0.9.1';
+  const instJarUrl =
+    latestInstaller?.url ??
+    `https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/${encodeURIComponent(instVer)}/quilt-installer-${encodeURIComponent(instVer)}.jar`;
+
+  const versions: LoaderVersionOption[] = list.slice(0, 40).map((item, idx) => {
+    const ver = item.loader?.version ?? '';
+    const isBeta = /-beta|-alpha/i.test(ver);
+    return {
+      version: ver,
+      mcVersion,
+      loader: 'quilt',
+      stable: !isBeta,
+      tag: idx === 0 ? 'recommended' : isBeta ? 'beta' : 'stable',
+      installerUrl: instJarUrl,
+      installerFileName: `quilt-installer-${instVer}.jar`,
+      profileJsonUrl: `https://meta.quiltmc.org/v3/versions/loader/${encodeURIComponent(mcVersion)}/${encodeURIComponent(ver)}/profile/json`,
+      sourceLabel: 'meta.quiltmc.org',
+    };
+  });
+  return { versions: versions.filter((v) => Boolean(v.version)), sourceUrl };
+}
+
+interface ResourcePackCheckInput {
+  id: string;
+  fileName: string;
+  name: string;
+  sha1: string;
+}
+
+async function lookupCurseForgeTextureWidget(
+  slugCandidates: string[],
+  mcVersion: string
+): Promise<ResourcePackUpdateMatch | null> {
+  for (const slug of slugCandidates.slice(0, 3)) {
+    try {
+      const res = await fetch(`${CFWIDGET_TEXTURE_API}/${encodeURIComponent(slug)}`, {
+        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!res.ok) continue;
+      const proj = (await res.json()) as CfWidgetProject & { thumbnail?: string };
+      if (!proj?.id) continue;
+      const files = proj.files ?? [];
+      const matching = files.filter((f) => {
+        if (!f.name?.toLowerCase().endsWith('.zip')) return false;
+        if (!mcVersion) return true;
+        const versLower = (f.versions ?? []).map((v) => v.toLowerCase());
+        return f.version === mcVersion || versLower.includes(mcVersion.toLowerCase());
+      });
+      const best =
+        matching.find((f) => f.type === 'release') ??
+        matching[0] ??
+        files.find((f) => f.name?.toLowerCase().endsWith('.zip'));
+      if (!best) continue;
+      const cdnUrl = buildCurseForgeCdnUrl(best.id, best.name);
+      if (!cdnUrl) continue;
+      return {
+        source: 'curseforge',
+        projectId: String(proj.id),
+        projectSlug: slug,
+        projectTitle: proj.title || slug,
+        projectUrl: proj.urls?.curseforge ?? `https://www.curseforge.com/minecraft/texture-packs/${slug}`,
+        iconUrl: proj.thumbnail,
+        latestVersionNumber: best.display || best.name,
+        latestVersionId: String(best.id),
+        latestFileName: best.name,
+        latestFileSize: best.filesize || 0,
+        downloadUrl: cdnUrl,
+        datePublished: best.uploaded_at || new Date().toISOString(),
+        gameVersions: best.versions ?? (mcVersion ? [mcVersion] : []),
+        matchedBy: 'slug',
+      };
+    } catch {
+      // try next slug
+    }
+  }
+  return null;
+}
+
+interface CurseForgeRpItem extends CurseForgeModItem {
+  logo?: { thumbnailUrl?: string; url?: string };
+}
+
+async function searchCurseForgeTexturePacks(
+  query: string,
+  slugCandidates: string[],
+  apiKey?: string
+): Promise<CurseForgeRpItem[]> {
+  const found = new Map<number, CurseForgeRpItem>();
+  const cleanQuery = query.trim();
+  const tasks: Array<Promise<void>> = [];
+
+  for (const slug of slugCandidates.slice(0, 2)) {
+    tasks.push(
+      (async () => {
+        const params = new URLSearchParams({ gameId: '432', classId: '12', slug });
+        const payload = await fetchCurseForgeApiJson<{ data?: CurseForgeRpItem[] }>(
+          `/mods/search?${params.toString()}`,
+          apiKey
+        );
+        for (const item of payload?.data ?? []) {
+          if (item?.id && !found.has(item.id)) found.set(item.id, item);
+        }
+      })()
+    );
+  }
+
+  if (cleanQuery) {
+    tasks.push(
+      (async () => {
+        const params = new URLSearchParams({
+          gameId: '432',
+          classId: '12',
+          searchFilter: cleanQuery,
+          sortField: '2',
+          sortOrder: 'desc',
+          pageSize: '8',
+        });
+        const payload = await fetchCurseForgeApiJson<{ data?: CurseForgeRpItem[] }>(
+          `/mods/search?${params.toString()}`,
+          apiKey
+        );
+        for (const item of payload?.data ?? []) {
+          if (item?.id && !found.has(item.id)) found.set(item.id, item);
+        }
+      })()
+    );
+  }
+
+  await Promise.all(tasks);
+  return Array.from(found.values());
+}
+
+async function searchGitHubResourcePackReleases(
+  query: string,
+  directOwnerRepo?: string
+): Promise<WebResourcePackSearchResult[]> {
+  const results: WebResourcePackSearchResult[] = [];
+  const headers = { 'User-Agent': USER_AGENT, Accept: 'application/vnd.github+json' };
+  try {
+    let repos: Array<{
+      full_name: string;
+      name: string;
+      description: string | null;
+      html_url: string;
+      owner?: { avatar_url?: string };
+    }> = [];
+    if (directOwnerRepo) {
+      const r = await fetch(`https://api.github.com/repos/${directOwnerRepo}`, {
+        headers,
+        signal: AbortSignal.timeout(4500),
+      });
+      if (r.ok) repos = [await r.json()];
+    } else {
+      const q = `${query.trim()} minecraft resource pack`;
+      const r = await fetch(
+        `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&per_page=3`,
+        { headers, signal: AbortSignal.timeout(4500) }
+      );
+      if (r.ok) {
+        const json = (await r.json()) as { items?: typeof repos };
+        repos = json.items ?? [];
+      }
+    }
+
+    for (const repo of repos.slice(0, 3)) {
+      try {
+        const relRes = await fetch(`https://api.github.com/repos/${repo.full_name}/releases?per_page=3`, {
+          headers,
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!relRes.ok) continue;
+        const releases = (await relRes.json()) as Array<{
+          tag_name: string;
+          name: string;
+          html_url: string;
+          published_at?: string;
+          assets?: Array<{ id: number; name: string; size: number; browser_download_url: string }>;
+        }>;
+        for (const rel of releases) {
+          const zipAsset = (rel.assets ?? []).find((a) => a.name.toLowerCase().endsWith('.zip'));
+          if (!zipAsset) continue;
+          results.push({
+            id: `gh-rp-${repo.full_name}-${zipAsset.id}`,
+            source: 'github',
+            title: repo.name,
+            description: repo.description ?? undefined,
+            iconUrl: repo.owner?.avatar_url,
+            projectUrl: rel.html_url || repo.html_url,
+            versionNumber: rel.tag_name || rel.name,
+            fileName: zipAsset.name,
+            fileSize: zipAsset.size,
+            downloadUrl: zipAsset.browser_download_url,
+            datePublished: rel.published_at,
+            note: 'Релиз GitHub',
+          });
+          break;
+        }
+      } catch {
+        // skip
+      }
+    }
+  } catch {
+    // skip
+  }
+  return results;
+}
 
 interface CheckModInput {
   id: string;
@@ -2988,6 +3375,1133 @@ async function createAppServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Ошибка скачивания файла',
+      });
+    }
+  });
+
+  // ===========================
+  // Loader Versions & Unpacking
+  // ===========================
+  app.get('/api/loaders/versions', async (req, res) => {
+    try {
+      const mcVersion = typeof req.query.mcVersion === 'string' ? req.query.mcVersion.trim() : '';
+      const rawLoader = typeof req.query.loader === 'string' ? req.query.loader.trim().toLowerCase() : '';
+      if (!mcVersion || !/^[0-9a-zA-Z._-]+$/.test(mcVersion)) {
+        res.status(400).json({ error: 'Укажите корректную версию Minecraft.' });
+        return;
+      }
+      if (!['neoforge', 'forge', 'fabric', 'quilt'].includes(rawLoader)) {
+        res.status(400).json({ error: 'Поддерживаются ядра: neoforge, forge, fabric, quilt.' });
+        return;
+      }
+      const loader = rawLoader as Exclude<ModLoader, 'unknown'>;
+      const result = await fetchLoaderVersionsForMc(mcVersion, loader);
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Не удалось получить список версий ядра.',
+      });
+    }
+  });
+
+  app.post('/api/loaders/prepare', async (req, res) => {
+    try {
+      const body = req.body as {
+        packName?: string;
+        mcVersion?: string;
+        loader?: string;
+        loaderVersion?: string;
+        includeInstallerJar?: boolean;
+      };
+      const packName = sanitizePackName(typeof body.packName === 'string' ? body.packName : 'Kast-Pack');
+      const mcVersion = typeof body.mcVersion === 'string' ? body.mcVersion.trim() : '';
+      const rawLoader = typeof body.loader === 'string' ? body.loader.trim().toLowerCase() : '';
+      const loaderVersion = typeof body.loaderVersion === 'string' ? body.loaderVersion.trim() : '';
+      const includeInstallerJar = Boolean(body.includeInstallerJar);
+
+      if (!mcVersion || !/^[0-9a-zA-Z._-]+$/.test(mcVersion)) {
+        res.status(400).json({ error: 'Укажите корректную версию Minecraft.' });
+        return;
+      }
+      if (!['neoforge', 'forge', 'fabric', 'quilt'].includes(rawLoader)) {
+        res.status(400).json({ error: 'Неподдерживаемое ядро.' });
+        return;
+      }
+      const loader = rawLoader as Exclude<ModLoader, 'unknown'>;
+
+      const { versions, sourceUrl } = await fetchLoaderVersionsForMc(mcVersion, loader);
+      const selected = loaderVersion
+        ? versions.find((v) => v.version === loaderVersion)
+        : versions[0];
+      if (!selected) {
+        res.status(404).json({
+          error: `Версия ядра ${loader} ${loaderVersion || ''} для Minecraft ${mcVersion} не найдена.`,
+        });
+        return;
+      }
+
+      const profileId = `${loader}-${mcVersion}-${selected.version}`.replace(/[^a-zA-Z0-9._-]+/g, '-');
+      const files: PreparedLoaderFile[] = [];
+      const pushTextFile = (relativePath: string, content: string) => {
+        const buf = Buffer.from(content, 'utf8');
+        files.push({ relativePath, size: buf.byteLength, base64: buf.toString('base64') });
+      };
+
+      // Always generate launcher-ready metadata
+      pushTextFile('mmc-pack.json', buildMmcPackJson(mcVersion, loader, selected.version));
+      pushTextFile('instance.cfg', buildInstanceCfg(packName));
+
+      let unpackedVersionFound = false;
+
+      if (selected.profileJsonUrl) {
+        try {
+          const profResp = await fetchWithSafeRedirects(selected.profileJsonUrl, {
+            allowedHosts: MOD_LOADER_HOST_ALLOWLIST,
+            timeoutMs: 15000,
+          });
+          if (profResp.ok) {
+            const profileText = await profResp.text();
+            pushTextFile(`versions/${profileId}/${profileId}.json`, profileText);
+            unpackedVersionFound = true;
+          }
+        } catch {
+          // continue and try installer jar below
+        }
+      }
+
+      // Download official installer .jar and extract version.json / install_profile.json via JSZip
+      try {
+        const instResp = await fetchWithSafeRedirects(selected.installerUrl, {
+          allowedHosts: MOD_LOADER_HOST_ALLOWLIST,
+          timeoutMs: 30000,
+        });
+        if (instResp.ok) {
+          const jarBuf = Buffer.from(await instResp.arrayBuffer());
+          if (jarBuf.length >= 4 && jarBuf[0] === 0x50 && jarBuf[1] === 0x4b && jarBuf.length <= 40 * 1024 * 1024) {
+            const zip = await JSZip.loadAsync(jarBuf);
+            const versionEntry = zip.file('version.json');
+            if (versionEntry && !unpackedVersionFound) {
+              const txt = await versionEntry.async('string');
+              pushTextFile(`versions/${profileId}/${profileId}.json`, txt);
+              unpackedVersionFound = true;
+            }
+            const installProfileEntry = zip.file('install_profile.json');
+            if (installProfileEntry) {
+              const txt = await installProfileEntry.async('string');
+              pushTextFile(`versions/${profileId}/install_profile.json`, txt);
+            }
+            if (includeInstallerJar) {
+              files.push({
+                relativePath: `installer/${selected.installerFileName}`,
+                size: jarBuf.byteLength,
+                base64: jarBuf.toString('base64'),
+              });
+              pushTextFile('installer/install-loader.bat', buildLoaderInstallBat(selected.installerFileName));
+              pushTextFile('installer/install-loader.sh', buildLoaderInstallSh(selected.installerFileName));
+            }
+          }
+        }
+      } catch {
+        // Metadata files are still provided if installer jar is temporarily unavailable
+      }
+
+      if (!unpackedVersionFound) {
+        pushTextFile(
+          `versions/${profileId}/README.txt`,
+          `Ядро: ${loader} ${selected.version} для Minecraft ${mcVersion}\r\nИсточник установщика: ${selected.installerUrl}\r\n`
+        );
+      }
+
+      const bundle: PreparedLoaderBundle = {
+        packName,
+        mcVersion,
+        loader,
+        loaderVersion: selected.version,
+        profileId,
+        sourceUrl: selected.installerUrl || sourceUrl,
+        unpackedFiles: files.map((f) => f.relativePath),
+        files,
+      };
+      res.json(bundle);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка скачивания и распаковки ядра.',
+      });
+    }
+  });
+
+  // ===========================
+  // Safe Image Proxy for Resource Pack Icons
+  // ===========================
+  app.get('/api/image-proxy', async (req, res) => {
+    try {
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+      if (!rawUrl || !isSafePublicHttpsUrl(rawUrl)) {
+        res.status(400).end();
+        return;
+      }
+      const upstream = await fetchWithSafeRedirects(rawUrl, {
+        headers: { 'User-Agent': USER_AGENT, Accept: 'image/png,image/jpeg,image/webp,image/gif,*/*' },
+        timeoutMs: 8000,
+        maxHops: 3,
+      });
+      if (!upstream.ok) {
+        res.status(404).end();
+        return;
+      }
+      const ct = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!ALLOWED_IMAGE_TYPES.has(ct)) {
+        res.status(415).end();
+        return;
+      }
+      const contentLen = Number(upstream.headers.get('content-length') || '0');
+      if (contentLen > 2 * 1024 * 1024) {
+        res.status(413).end();
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.byteLength > 2 * 1024 * 1024) {
+        res.status(413).end();
+        return;
+      }
+      res.setHeader('Content-Type', ct);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  // ===========================
+  // Resource Packs APIs
+  // ===========================
+  app.post('/api/resourcepacks/check-updates', async (req, res) => {
+    try {
+      const body = req.body as { mcVersion?: string; packs?: ResourcePackCheckInput[] };
+      const mcVersion = typeof body.mcVersion === 'string' && body.mcVersion.trim() ? body.mcVersion.trim() : '1.21.1';
+      const packs = Array.isArray(body.packs) ? body.packs.slice(0, 150) : [];
+      if (packs.length === 0) {
+        res.json({ results: {} });
+        return;
+      }
+
+      const results: Record<
+        string,
+        {
+          status: 'update_available' | 'up_to_date' | 'not_found' | 'error';
+          match?: ResourcePackUpdateMatch;
+          installedDatePublished?: string;
+          installedProjectUrl?: string;
+          error?: string;
+        }
+      > = {};
+
+      const validHashes = packs.map((p) => p.sha1).filter((h) => /^[a-f0-9]{40}$/i.test(h));
+      let hashUpdateMap: Record<string, ModrinthVersion> = {};
+      let exactMap: Record<string, ModrinthVersion> = {};
+
+      if (validHashes.length > 0) {
+        const [updRes, exactRes] = await Promise.all([
+          fetchModrinthJson<Record<string, ModrinthVersion>>('/version_files/update', {
+            method: 'POST',
+            body: JSON.stringify({
+              hashes: validHashes,
+              algorithm: 'sha1',
+              loaders: ['minecraft'],
+              game_versions: [mcVersion],
+            }),
+          }).catch(() => ({} as Record<string, ModrinthVersion>)),
+          fetchModrinthJson<Record<string, ModrinthVersion>>('/version_files', {
+            method: 'POST',
+            body: JSON.stringify({ hashes: validHashes, algorithm: 'sha1' }),
+          }).catch(() => ({} as Record<string, ModrinthVersion>)),
+        ]);
+        hashUpdateMap = updRes;
+        exactMap = exactRes;
+      }
+
+      const projIds = Array.from(
+        new Set([...Object.values(hashUpdateMap), ...Object.values(exactMap)].map((v) => v.project_id).filter(Boolean))
+      );
+      const projMetaMap = new Map<string, { title: string; slug: string; icon_url?: string }>();
+      if (projIds.length > 0) {
+        try {
+          const projs = await fetchModrinthJson<Array<{ id: string; slug: string; title: string; icon_url?: string }>>(
+            `/projects?ids=${encodeURIComponent(JSON.stringify(projIds))}`
+          );
+          for (const p of projs) {
+            projMetaMap.set(p.id, { title: p.title, slug: p.slug, icon_url: p.icon_url });
+          }
+        } catch {
+          // continue
+        }
+      }
+
+      const unmatched: ResourcePackCheckInput[] = [];
+      for (const rp of packs) {
+        const byHash = hashUpdateMap[rp.sha1];
+        const exact = exactMap[rp.sha1];
+        if (byHash) {
+          const file = pickPrimaryZipFile(byHash);
+          if (file) {
+            const pMeta = projMetaMap.get(byHash.project_id);
+            const slug = pMeta?.slug ?? byHash.project_id;
+            const match: ResourcePackUpdateMatch = {
+              source: 'modrinth',
+              projectId: byHash.project_id,
+              projectSlug: slug,
+              projectTitle: pMeta?.title ?? rp.name,
+              projectUrl: `https://modrinth.com/resourcepack/${slug}`,
+              iconUrl: pMeta?.icon_url,
+              latestVersionNumber: byHash.version_number,
+              latestVersionId: byHash.id,
+              latestFileName: file.filename,
+              latestFileSize: file.size,
+              latestFileSha1: file.hashes?.sha1,
+              downloadUrl: file.url,
+              datePublished: byHash.date_published,
+              gameVersions: byHash.game_versions,
+              matchedBy: 'hash',
+            };
+            const hasUpdate = Boolean(
+              (match.latestFileSha1 && match.latestFileSha1 !== rp.sha1) ||
+                (match.latestFileName && match.latestFileName.toLowerCase() !== rp.fileName.toLowerCase())
+            );
+            results[rp.id] = {
+              status: hasUpdate ? 'update_available' : 'up_to_date',
+              match,
+              installedDatePublished: exact?.date_published ?? (!hasUpdate ? byHash.date_published : undefined),
+              installedProjectUrl: match.projectUrl,
+            };
+            continue;
+          }
+        }
+        unmatched.push(rp);
+      }
+
+      const CONCURRENCY = 5;
+      for (let i = 0; i < unmatched.length; i += CONCURRENCY) {
+        const slice = unmatched.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          slice.map(async (rp) => {
+            try {
+              const aliases = normalizeSlugCandidate(rp.name, rp.name);
+              const facets = JSON.stringify([['project_type:resourcepack']]);
+              const search = await fetchModrinthJson<{
+                hits: Array<ModrinthSearchHit & { icon_url?: string }>;
+              }>(`/search?query=${encodeURIComponent(rp.name)}&facets=${encodeURIComponent(facets)}&limit=5`);
+
+              const ranked = [...(search.hits ?? [])].sort(
+                (a, b) =>
+                  scoreSearchHit(b, aliases[0] || rp.name, rp.name, aliases) -
+                  scoreSearchHit(a, aliases[0] || rp.name, rp.name, aliases)
+              );
+              const best = ranked[0];
+              if (best && scoreSearchHit(best, aliases[0] || rp.name, rp.name, aliases) >= 60) {
+                const strictVers = await fetchModrinthJson<ModrinthVersion[]>(
+                  `/project/${encodeURIComponent(best.project_id)}/version?game_versions=${encodeURIComponent(
+                    JSON.stringify([mcVersion])
+                  )}`
+                );
+                let bestVer = pickBestVersion(strictVers);
+                if (!bestVer) {
+                  const anyVers = await fetchModrinthJson<ModrinthVersion[]>(
+                    `/project/${encodeURIComponent(best.project_id)}/version`
+                  );
+                  bestVer = pickBestVersion(anyVers);
+                }
+                const file = bestVer ? pickPrimaryZipFile(bestVer) : undefined;
+                if (bestVer && file) {
+                  const match: ResourcePackUpdateMatch = {
+                    source: 'modrinth',
+                    projectId: best.project_id,
+                    projectSlug: best.slug,
+                    projectTitle: best.title,
+                    projectUrl: `https://modrinth.com/resourcepack/${best.slug}`,
+                    iconUrl: best.icon_url,
+                    latestVersionNumber: bestVer.version_number,
+                    latestVersionId: bestVer.id,
+                    latestFileName: file.filename,
+                    latestFileSize: file.size,
+                    latestFileSha1: file.hashes?.sha1,
+                    downloadUrl: file.url,
+                    datePublished: bestVer.date_published,
+                    gameVersions: bestVer.game_versions,
+                    matchedBy: 'name_search',
+                  };
+                  const hasUpdate = Boolean(
+                    rp.sha1 && match.latestFileSha1
+                      ? match.latestFileSha1 !== rp.sha1
+                      : match.latestFileName.toLowerCase() !== rp.fileName.toLowerCase()
+                  );
+                  results[rp.id] = {
+                    status: hasUpdate ? 'update_available' : 'up_to_date',
+                    match,
+                    installedDatePublished: !hasUpdate ? match.datePublished : undefined,
+                    installedProjectUrl: match.projectUrl,
+                  };
+                  return;
+                }
+              }
+
+              // CurseForge texture-packs fallback via CFWidget
+              const cfMatch = await lookupCurseForgeTextureWidget(aliases, mcVersion);
+              if (cfMatch) {
+                const hasUpdate = cfMatch.latestFileName.toLowerCase() !== rp.fileName.toLowerCase();
+                results[rp.id] = {
+                  status: hasUpdate ? 'update_available' : 'up_to_date',
+                  match: cfMatch,
+                  installedDatePublished: !hasUpdate ? cfMatch.datePublished : undefined,
+                  installedProjectUrl: cfMatch.projectUrl,
+                };
+                return;
+              }
+
+              results[rp.id] = { status: 'not_found' };
+            } catch (err) {
+              results[rp.id] = {
+                status: 'error',
+                error: err instanceof Error ? err.message : 'Ошибка проверки ресурспака',
+              };
+            }
+          })
+        );
+      }
+
+      res.json({ results });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка проверки обновлений ресурспаков.',
+      });
+    }
+  });
+
+  app.post('/api/resourcepacks/web-search', async (req, res) => {
+    try {
+      const body = req.body as { query?: string; mcVersion?: string };
+      const rawQuery = typeof body.query === 'string' ? body.query.trim() : '';
+      if (!rawQuery) {
+        res.status(400).json({ error: 'Введите название ресурспака или ссылку.' });
+        return;
+      }
+      const mcVersion = typeof body.mcVersion === 'string' && body.mcVersion.trim() ? body.mcVersion.trim() : '1.21.1';
+      const parsed = parseExternalModUrl(rawQuery);
+      const searchTerms = parsed.query || rawQuery;
+      const slugCandidates = normalizeSlugCandidate(parsed.slug || searchTerms, searchTerms);
+      const results: WebResourcePackSearchResult[] = [];
+      let parsedSiteNote: string | undefined;
+
+      if (parsed.kind === 'direct_zip' && parsed.url && isSafePublicHttpsUrl(parsed.url)) {
+        results.push({
+          id: `direct-zip-${Date.now()}`,
+          source: 'web',
+          title: parsed.query,
+          projectUrl: parsed.url,
+          fileName: parsed.query,
+          downloadUrl: parsed.url,
+          note: 'Прямая ссылка на .zip',
+        });
+      }
+
+      if ((parsed.kind === 'minecraft-inside' || parsed.kind === 'webpage') && parsed.url && isSafePublicHttpsUrl(parsed.url)) {
+        try {
+          const pageRes = await fetch(parsed.url, {
+            headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html,application/xhtml+xml' },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (pageRes.ok) {
+            const html = (await pageRes.text()).slice(0, 1200000);
+            const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+            const pageTitle = titleMatch?.[1] ? decodeHtmlEntities(titleMatch[1]) : parsed.query;
+            const ogImgMatch = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+            const ogImg = ogImgMatch?.[1] && isSafePublicHttpsUrl(ogImgMatch[1]) ? ogImgMatch[1] : undefined;
+            const zipMatches = Array.from(
+              new Set(
+                [...html.matchAll(/href=["']([^"']+\.zip(?:\?[^"']*)?)["']/gi)].map((m) => {
+                  try {
+                    return new URL(m[1], parsed.url).toString();
+                  } catch {
+                    return '';
+                  }
+                })
+              )
+            ).filter((u) => isSafePublicHttpsUrl(u));
+            for (const zipUrl of zipMatches.slice(0, 4)) {
+              const fn = new URL(zipUrl).pathname.split('/').pop() || 'resourcepack.zip';
+              results.push({
+                id: `web-zip-${fn}`,
+                source: parsed.kind === 'minecraft-inside' ? 'minecraft-inside' : 'web',
+                title: pageTitle,
+                iconUrl: ogImg,
+                projectUrl: parsed.url,
+                fileName: fn,
+                downloadUrl: zipUrl,
+                note: 'Найдено на указанной странице',
+              });
+            }
+            if (zipMatches.length === 0) {
+              parsedSiteNote = `Страница открыта (${pageTitle}), прямые .zip ссылки не найдены — ниже результаты с Modrinth, CurseForge и GitHub.`;
+            }
+          } else {
+            parsedSiteNote = `Сайт вернул HTTP ${pageRes.status} — показаны результаты с Modrinth, CurseForge и GitHub.`;
+          }
+        } catch {
+          parsedSiteNote = `Не удалось прочитать страницу напрямую — показаны результаты по названию «${searchTerms}».`;
+        }
+      }
+
+      const cfKey = process.env.CURSEFORGE_API_KEY?.trim();
+
+      const [mrHits, cfItems, cfWidget, ghItems, ddgItems] = await Promise.all([
+        (async () => {
+          const collected: Array<ModrinthSearchHit & { icon_url?: string }> = [];
+          try {
+            const facets = JSON.stringify([['project_type:resourcepack'], [`versions:${mcVersion}`]]);
+            const strict = await fetchModrinthJson<{ hits: Array<ModrinthSearchHit & { icon_url?: string }> }>(
+              `/search?query=${encodeURIComponent(searchTerms)}&facets=${encodeURIComponent(facets)}&limit=6`
+            );
+            collected.push(...(strict.hits ?? []));
+          } catch {
+            // ignore
+          }
+          try {
+            const broad = await fetchModrinthJson<{ hits: Array<ModrinthSearchHit & { icon_url?: string }> }>(
+              `/search?query=${encodeURIComponent(searchTerms)}&facets=${encodeURIComponent(
+                JSON.stringify([['project_type:resourcepack']])
+              )}&limit=6`
+            );
+            for (const h of broad.hits ?? []) {
+              if (!collected.some((x) => x.project_id === h.project_id)) collected.push(h);
+            }
+          } catch {
+            // ignore
+          }
+          return collected;
+        })(),
+        searchCurseForgeTexturePacks(searchTerms, slugCandidates, cfKey),
+        lookupCurseForgeTextureWidget(slugCandidates, mcVersion),
+        searchGitHubResourcePackReleases(searchTerms, parsed.ownerRepo),
+        (async (): Promise<WebResourcePackSearchResult[]> => {
+          try {
+            const q = `${searchTerms} minecraft ${mcVersion} resource pack`;
+            const r = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
+              headers: { 'User-Agent': BROWSER_UA, Accept: 'text/html' },
+              signal: AbortSignal.timeout(4500),
+            });
+            if (!r.ok || r.status === 202) return [];
+            const html = (await r.text()).slice(0, 500000);
+            const out: WebResourcePackSearchResult[] = [];
+            const regex = /<a[^>]*class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+            let m: RegExpExecArray | null;
+            while ((m = regex.exec(html)) !== null && out.length < 5) {
+              let href = m[1].replace(/&amp;/g, '&');
+              if (href.startsWith('//')) href = `https:${href}`;
+              try {
+                const u = new URL(href, 'https://html.duckduckgo.com');
+                const uddg = u.searchParams.get('uddg');
+                if (uddg) href = uddg;
+              } catch {
+                continue;
+              }
+              if (!isSafePublicHttpsUrl(href)) continue;
+              const titleText = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, ''));
+              if (!titleText || !isRelevantWebHit(searchTerms, titleText, href)) continue;
+              const host = new URL(href).hostname.replace(/^www\./, '').toLowerCase();
+              out.push({
+                id: `ddg-rp-${out.length}-${compactNormalize(href).slice(0, 14)}`,
+                source: host.includes('modrinth')
+                  ? 'modrinth'
+                  : host.includes('curseforge')
+                    ? 'curseforge'
+                    : host.includes('github.com')
+                      ? 'github'
+                      : host.includes('minecraft-inside')
+                        ? 'minecraft-inside'
+                        : 'web',
+                title: titleText,
+                projectUrl: href,
+                note: `Веб-поиск (${host})`,
+              });
+            }
+            return out;
+          } catch {
+            return [];
+          }
+        })(),
+      ]);
+
+      await Promise.all(
+        mrHits.slice(0, 6).map(async (hit) => {
+          try {
+            const strictVers = await fetchModrinthJson<ModrinthVersion[]>(
+              `/project/${encodeURIComponent(hit.project_id)}/version?game_versions=${encodeURIComponent(
+                JSON.stringify([mcVersion])
+              )}`
+            );
+            let bestVer = pickBestVersion(strictVers);
+            let note = `MC ${mcVersion} · Modrinth`;
+            if (!bestVer) {
+              const anyVers = await fetchModrinthJson<ModrinthVersion[]>(
+                `/project/${encodeURIComponent(hit.project_id)}/version`
+              );
+              bestVer = pickBestVersion(anyVers);
+              if (bestVer) {
+                note = `Версии: ${bestVer.game_versions.slice(0, 3).join(', ')}`;
+              }
+            }
+            const file = bestVer ? pickPrimaryZipFile(bestVer) : undefined;
+            results.push({
+              id: `mr-rp-${hit.project_id}`,
+              source: 'modrinth',
+              title: hit.title,
+              description: hit.description,
+              iconUrl: hit.icon_url,
+              projectUrl: `https://modrinth.com/resourcepack/${hit.slug}`,
+              versionNumber: bestVer?.version_number,
+              fileName: file?.filename,
+              fileSize: file?.size,
+              downloadUrl: file?.url,
+              datePublished: bestVer?.date_published,
+              gameVersions: bestVer?.game_versions,
+              note,
+            });
+          } catch {
+            results.push({
+              id: `mr-rp-${hit.project_id}`,
+              source: 'modrinth',
+              title: hit.title,
+              description: hit.description,
+              iconUrl: hit.icon_url,
+              projectUrl: `https://modrinth.com/resourcepack/${hit.slug}`,
+              note: 'Открыть на Modrinth',
+            });
+          }
+        })
+      );
+
+      if (cfWidget && !results.some((r) => r.projectUrl === cfWidget.projectUrl)) {
+        results.push({
+          id: `cf-rp-${cfWidget.projectId}`,
+          source: 'curseforge',
+          title: cfWidget.projectTitle,
+          iconUrl: cfWidget.iconUrl,
+          projectUrl: cfWidget.projectUrl,
+          versionNumber: cfWidget.latestVersionNumber,
+          fileName: cfWidget.latestFileName,
+          fileSize: cfWidget.latestFileSize,
+          downloadUrl: cfWidget.downloadUrl,
+          datePublished: cfWidget.datePublished,
+          gameVersions: cfWidget.gameVersions,
+          note: 'CurseForge CDN',
+        });
+      }
+
+      for (const cf of cfItems.slice(0, 4)) {
+        const projUrl = cf.links?.websiteUrl ?? `https://www.curseforge.com/minecraft/texture-packs/${cf.slug}`;
+        if (results.some((r) => r.projectUrl === projUrl)) continue;
+        results.push({
+          id: `cf-rp-item-${cf.id}`,
+          source: 'curseforge',
+          title: cf.name,
+          description: cf.summary,
+          iconUrl: cf.logo?.thumbnailUrl || cf.logo?.url,
+          projectUrl: projUrl,
+          note: 'CurseForge (откройте страницу для выбора версии)',
+        });
+      }
+
+      for (const gh of ghItems) {
+        if (!results.some((r) => r.downloadUrl && r.downloadUrl === gh.downloadUrl)) {
+          results.push(gh);
+        }
+      }
+
+      for (const w of ddgItems) {
+        if (!results.some((r) => r.projectUrl === w.projectUrl)) {
+          results.push(w);
+        }
+      }
+
+      res.json({
+        results,
+        parsedSiteNote,
+        externalSearchLinks: buildResourcePackSearchLinks(searchTerms, mcVersion),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка поиска ресурспаков.',
+      });
+    }
+  });
+
+  app.post('/api/resourcepacks/inspect-install', async (req, res) => {
+    try {
+      const body = req.body as { query?: string; url?: string; mcVersion?: string };
+      const rawName = typeof body.query === 'string' ? body.query.trim() : '';
+      const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+      if (!rawName && !rawUrl) {
+        res.status(400).json({ error: 'Введите название ресурспака или ссылку на него.' });
+        return;
+      }
+      const mcVersion = typeof body.mcVersion === 'string' && body.mcVersion.trim() ? body.mcVersion.trim() : '1.21.1';
+      const parsed = rawUrl ? parseExternalModUrl(rawUrl) : null;
+      const searchTerms = rawName || parsed?.query || rawUrl;
+      const slugCandidates = normalizeSlugCandidate(parsed?.slug || searchTerms, searchTerms);
+      const externalSearchLinks = buildResourcePackSearchLinks(searchTerms, mcVersion);
+
+      let packMatch: ResourcePackUpdateMatch | undefined;
+      let note: string | undefined;
+
+      if (parsed?.kind === 'direct_zip' && parsed.url && isSafePublicHttpsUrl(parsed.url)) {
+        const fn = parsed.query || 'resourcepack.zip';
+        packMatch = {
+          source: 'unknown',
+          projectId: fn,
+          projectTitle: rawName || fn.replace(/\.zip$/i, ''),
+          projectUrl: parsed.url,
+          latestVersionNumber: 'из ссылки',
+          latestVersionId: fn,
+          latestFileName: fn,
+          latestFileSize: 0,
+          downloadUrl: parsed.url,
+          datePublished: new Date().toISOString(),
+          gameVersions: [mcVersion],
+          matchedBy: 'name_search',
+        };
+      }
+
+      if (!packMatch && parsed?.kind === 'curseforge') {
+        const cfMatch = await lookupCurseForgeTextureWidget(slugCandidates, mcVersion);
+        if (cfMatch) packMatch = cfMatch;
+      }
+
+      if (!packMatch && parsed?.kind === 'github' && parsed.ownerRepo) {
+        const ghList = await searchGitHubResourcePackReleases(searchTerms, parsed.ownerRepo);
+        const first = ghList.find((g) => g.downloadUrl);
+        if (first && first.downloadUrl) {
+          packMatch = {
+            source: 'unknown',
+            projectId: first.id,
+            projectTitle: first.title,
+            projectUrl: first.projectUrl,
+            iconUrl: first.iconUrl,
+            latestVersionNumber: first.versionNumber || 'release',
+            latestVersionId: first.id,
+            latestFileName: first.fileName || 'resourcepack.zip',
+            latestFileSize: first.fileSize || 0,
+            downloadUrl: first.downloadUrl,
+            datePublished: first.datePublished || new Date().toISOString(),
+            gameVersions: [mcVersion],
+            matchedBy: 'name_search',
+          };
+        }
+      }
+
+      if (!packMatch) {
+        // Direct slug check + faceted search on Modrinth
+        let resolvedProj: { id: string; slug: string; title: string; icon_url?: string } | null = null;
+        for (const candidate of slugCandidates.slice(0, 3)) {
+          try {
+            const p = await fetchModrinthJson<{
+              id: string;
+              slug: string;
+              title: string;
+              icon_url?: string;
+              project_type: string;
+            }>(`/project/${encodeURIComponent(candidate)}`);
+            if (p && p.project_type === 'resourcepack') {
+              resolvedProj = { id: p.id, slug: p.slug, title: p.title, icon_url: p.icon_url };
+              break;
+            }
+          } catch {
+            // continue
+          }
+        }
+        if (!resolvedProj) {
+          try {
+            const s = await fetchModrinthJson<{ hits: Array<ModrinthSearchHit & { icon_url?: string }> }>(
+              `/search?query=${encodeURIComponent(searchTerms)}&facets=${encodeURIComponent(
+                JSON.stringify([['project_type:resourcepack']])
+              )}&limit=5`
+            );
+            const ranked = [...(s.hits ?? [])].sort(
+              (a, b) =>
+                scoreSearchHit(b, parsed?.slug || searchTerms, searchTerms, slugCandidates) -
+                scoreSearchHit(a, parsed?.slug || searchTerms, searchTerms, slugCandidates)
+            );
+            const best = ranked[0];
+            if (best && scoreSearchHit(best, parsed?.slug || searchTerms, searchTerms, slugCandidates) >= 55) {
+              resolvedProj = { id: best.project_id, slug: best.slug, title: best.title, icon_url: best.icon_url };
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (resolvedProj) {
+          const strictVers = await fetchModrinthJson<ModrinthVersion[]>(
+            `/project/${encodeURIComponent(resolvedProj.id)}/version?game_versions=${encodeURIComponent(
+              JSON.stringify([mcVersion])
+            )}`
+          );
+          let bestVer = pickBestVersion(strictVers);
+          if (!bestVer) {
+            const anyVers = await fetchModrinthJson<ModrinthVersion[]>(
+              `/project/${encodeURIComponent(resolvedProj.id)}/version`
+            );
+            bestVer = pickBestVersion(anyVers);
+            if (bestVer) {
+              note = `Точной версии под ${mcVersion} нет — подобран последний релиз (${bestVer.game_versions.slice(0, 2).join(', ')}).`;
+            }
+          }
+          const file = bestVer ? pickPrimaryZipFile(bestVer) : undefined;
+          if (bestVer && file) {
+            packMatch = {
+              source: 'modrinth',
+              projectId: resolvedProj.id,
+              projectSlug: resolvedProj.slug,
+              projectTitle: resolvedProj.title,
+              projectUrl: `https://modrinth.com/resourcepack/${resolvedProj.slug}`,
+              iconUrl: resolvedProj.icon_url,
+              latestVersionNumber: bestVer.version_number,
+              latestVersionId: bestVer.id,
+              latestFileName: file.filename,
+              latestFileSize: file.size,
+              latestFileSha1: file.hashes?.sha1,
+              downloadUrl: file.url,
+              datePublished: bestVer.date_published,
+              gameVersions: bestVer.game_versions,
+              matchedBy: 'name_search',
+            };
+          }
+        }
+      }
+
+      if (!packMatch) {
+        const cfMatch = await lookupCurseForgeTextureWidget(slugCandidates, mcVersion);
+        if (cfMatch) packMatch = cfMatch;
+      }
+
+      const payload: ResourcePackInstallInspection = {
+        found: Boolean(packMatch),
+        queryUsed: searchTerms,
+        packMatch,
+        note:
+          note ??
+          (!packMatch
+            ? `Ресурспак «${searchTerms}» не найден автоматически — попробуйте ссылки ниже.`
+            : undefined),
+        externalSearchLinks,
+      };
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка проверки ресурспака.',
+      });
+    }
+  });
+
+  app.get('/api/download-resourcepack', async (req, res) => {
+    try {
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+      const fileName = typeof req.query.filename === 'string' ? req.query.filename : 'resourcepack.zip';
+      if (!rawUrl || !isSafePublicHttpsUrl(rawUrl)) {
+        res.status(403).json({ error: 'Unsafe URL blocked' });
+        return;
+      }
+      const parsedUrl = new URL(rawUrl);
+      const isKnownCdn = ALLOWED_DOWNLOAD_HOSTS.has(parsedUrl.hostname);
+      const isDirectZip = /\.zip(?:$|\?)/i.test(parsedUrl.pathname);
+      if (!isKnownCdn && !isDirectZip) {
+        res.status(403).json({ error: 'Host not in allowlist' });
+        return;
+      }
+
+      const upstream = await fetchWithSafeRedirects(parsedUrl.toString(), { timeoutMs: 30000 });
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: `Upstream download failed: ${upstream.status}` });
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+        res.status(415).json({ error: 'Скачанный файл не является корректным ZIP-архивом ресурспака' });
+        return;
+      }
+      const safeFileName = path.basename(fileName).replace(/[^a-zA-Z0-9._+-]/g, '_');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+      res.send(buf);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка скачивания ресурспака',
+      });
+    }
+  });
+
+  // ===========================
+  // Server Pack Classification (Client vs Server Mods)
+  // ===========================
+  app.post('/api/serverpack/classify-mods', async (req, res) => {
+    try {
+      const body = req.body as {
+        mcVersion?: string;
+        loader?: ModLoader;
+        mods?: Array<{
+          id: string;
+          fileName: string;
+          modId: string;
+          name: string;
+          currentVersion: string;
+          fileSize: number;
+          sha1: string;
+          environment?: string;
+          homepageUrl?: string;
+        }>;
+      };
+      const mcVersion = typeof body.mcVersion === 'string' && body.mcVersion.trim() ? body.mcVersion.trim() : '1.21.1';
+      const loader: ModLoader =
+        body.loader && ['fabric', 'neoforge', 'forge', 'quilt'].includes(body.loader)
+          ? body.loader
+          : 'neoforge';
+      const mods = Array.isArray(body.mods) ? body.mods.slice(0, 250) : [];
+      if (mods.length === 0) {
+        res.json({ classifications: [] });
+        return;
+      }
+
+      // 1. Batch resolve Modrinth versions + project client_side / server_side via SHA-1
+      const validHashes = mods.map((m) => m.sha1).filter((h) => /^[a-f0-9]{40}$/i.test(h));
+      let versionByHash: Record<string, ModrinthVersion> = {};
+      if (validHashes.length > 0) {
+        try {
+          versionByHash = await fetchModrinthJson<Record<string, ModrinthVersion>>('/version_files', {
+            method: 'POST',
+            body: JSON.stringify({ hashes: validHashes, algorithm: 'sha1' }),
+          });
+        } catch {
+          versionByHash = {};
+        }
+      }
+
+      const projectIds = Array.from(
+        new Set(Object.values(versionByHash).map((v) => v.project_id).filter(Boolean))
+      );
+      const mrProjectsMap = new Map<
+        string,
+        { id: string; slug: string; title: string; client_side?: string; server_side?: string; description?: string }
+      >();
+      if (projectIds.length > 0) {
+        try {
+          const projs = await fetchModrinthJson<
+            Array<{
+              id: string;
+              slug: string;
+              title: string;
+              client_side?: string;
+              server_side?: string;
+              description?: string;
+            }>
+          >(`/projects?ids=${encodeURIComponent(JSON.stringify(projectIds))}`);
+          for (const p of projs) mrProjectsMap.set(p.id, p);
+        } catch {
+          // continue
+        }
+      }
+
+      const cfKey = process.env.CURSEFORGE_API_KEY?.trim();
+      const classifications: ServerModClassification[] = new Array(mods.length);
+      const CONCURRENCY = 5;
+
+      for (let i = 0; i < mods.length; i += CONCURRENCY) {
+        const batch = mods.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          batch.map(async (mod, offset) => {
+            const idx = i + offset;
+            const aliases = normalizeSlugCandidate(mod.modId, mod.name);
+
+            // A. Modrinth SHA-1 exact project match
+            const mrVer = versionByHash[mod.sha1];
+            const mrProj = mrVer ? mrProjectsMap.get(mrVer.project_id) : undefined;
+            if (mrProj) {
+              const sideInfo = classifyModSideFromModrinth(mrProj.client_side, mrProj.server_side);
+              if (sideInfo) {
+                classifications[idx] = {
+                  id: mod.id,
+                  fileName: mod.fileName,
+                  modId: mod.modId,
+                  name: mod.name,
+                  currentVersion: mod.currentVersion,
+                  fileSize: mod.fileSize,
+                  side: sideInfo.side,
+                  include: sideInfo.side !== 'client_only',
+                  source: 'modrinth',
+                  reason: sideInfo.reason,
+                  projectUrl: `https://modrinth.com/mod/${mrProj.slug}`,
+                  clientSideRaw: mrProj.client_side,
+                  serverSideRaw: mrProj.server_side,
+                };
+                return;
+              }
+            }
+
+            // B. Modrinth slug / search fallback
+            for (const slug of aliases.slice(0, 2)) {
+              try {
+                const p = await fetchModrinthJson<{
+                  id: string;
+                  slug: string;
+                  title: string;
+                  project_type: string;
+                  client_side?: string;
+                  server_side?: string;
+                }>(`/project/${encodeURIComponent(slug)}`);
+                if (p && p.project_type === 'mod') {
+                  const sideInfo = classifyModSideFromModrinth(p.client_side, p.server_side);
+                  if (sideInfo) {
+                    classifications[idx] = {
+                      id: mod.id,
+                      fileName: mod.fileName,
+                      modId: mod.modId,
+                      name: mod.name,
+                      currentVersion: mod.currentVersion,
+                      fileSize: mod.fileSize,
+                      side: sideInfo.side,
+                      include: sideInfo.side !== 'client_only',
+                      source: 'modrinth',
+                      reason: sideInfo.reason,
+                      projectUrl: `https://modrinth.com/mod/${p.slug}`,
+                      clientSideRaw: p.client_side,
+                      serverSideRaw: p.server_side,
+                    };
+                    return;
+                  }
+                }
+              } catch {
+                // continue
+              }
+            }
+
+            // C. CurseForge Client/Server tags (via official API/CurseTools/CFWidget)
+            try {
+              const cfMatch = await lookupCurseForgeMulti(mod.modId, mod.name, aliases, mcVersion, loader, cfKey);
+              if (cfMatch) {
+                const cfSide = classifyModSideFromCurseForge(cfMatch.gameVersions);
+                if (cfSide) {
+                  classifications[idx] = {
+                    id: mod.id,
+                    fileName: mod.fileName,
+                    modId: mod.modId,
+                    name: mod.name,
+                    currentVersion: mod.currentVersion,
+                    fileSize: mod.fileSize,
+                    side: cfSide.side,
+                    include: cfSide.side !== 'client_only',
+                    source: 'curseforge',
+                    reason: cfSide.reason,
+                    projectUrl: cfMatch.projectUrl,
+                  };
+                  return;
+                }
+              }
+            } catch {
+              // ignore
+            }
+
+            // D. Local manifest (fabric.mod.json environment field)
+            const manifestSide = classifyModSideFromManifest(mod.environment);
+            if (manifestSide) {
+              classifications[idx] = {
+                id: mod.id,
+                fileName: mod.fileName,
+                modId: mod.modId,
+                name: mod.name,
+                currentVersion: mod.currentVersion,
+                fileSize: mod.fileSize,
+                side: manifestSide.side,
+                include: manifestSide.side !== 'client_only',
+                source: 'manifest',
+                reason: manifestSide.reason,
+                projectUrl: mod.homepageUrl,
+              };
+              return;
+            }
+
+            // E. GitHub homepage repository description hint (if linked)
+            if (mod.homepageUrl && /github\.com\/[^/]+\/[^/]+/i.test(mod.homepageUrl)) {
+              const m = mod.homepageUrl.match(/github\.com\/([^/]+\/[^/?#]+)/i);
+              if (m?.[1]) {
+                try {
+                  const ghResp = await fetch(`https://api.github.com/repos/${m[1].replace(/\.git$/, '')}`, {
+                    headers: { 'User-Agent': USER_AGENT, Accept: 'application/vnd.github+json' },
+                    signal: AbortSignal.timeout(4000),
+                  });
+                  if (ghResp.ok) {
+                    const repo = (await ghResp.json()) as { description?: string; html_url?: string };
+                    const hint = classifyModSideFromTextHint(repo.description);
+                    if (hint) {
+                      classifications[idx] = {
+                        id: mod.id,
+                        fileName: mod.fileName,
+                        modId: mod.modId,
+                        name: mod.name,
+                        currentVersion: mod.currentVersion,
+                        fileSize: mod.fileSize,
+                        side: hint.side,
+                        include: hint.side !== 'client_only',
+                        source: 'github',
+                        reason: hint.reason,
+                        projectUrl: repo.html_url || mod.homepageUrl,
+                      };
+                      return;
+                    }
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+            }
+
+            // F. Known client-only / server-only fallback list
+            const knownSide = classifyModSideFromKnownList(mod.modId, mod.fileName);
+            if (knownSide) {
+              classifications[idx] = {
+                id: mod.id,
+                fileName: mod.fileName,
+                modId: mod.modId,
+                name: mod.name,
+                currentVersion: mod.currentVersion,
+                fileSize: mod.fileSize,
+                side: knownSide.side,
+                include: knownSide.side !== 'client_only',
+                source: 'known_list',
+                reason: knownSide.reason,
+                projectUrl: mod.homepageUrl,
+              };
+              return;
+            }
+
+            // G. Default unknown — include carefully with manual warning
+            classifications[idx] = {
+              id: mod.id,
+              fileName: mod.fileName,
+              modId: mod.modId,
+              name: mod.name,
+              currentVersion: mod.currentVersion,
+              fileSize: mod.fileSize,
+              side: 'unknown',
+              include: true,
+              source: 'unknown',
+              reason: 'Сторона не подтверждена онлайн — проверьте вручную перед запуском сервера',
+              projectUrl: mod.homepageUrl,
+            };
+          })
+        );
+      }
+
+      res.json({ classifications });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка проверки стороны модов.',
       });
     }
   });

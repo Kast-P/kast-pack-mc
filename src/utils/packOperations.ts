@@ -2,6 +2,12 @@ import JSZip from 'jszip';
 import type { ParsedMod, ParsedResourcePack, VirtualPackFile } from '../types/modpack';
 import { parseJarMetadata } from './modParser';
 import { extractPngDataUrl, mapPackFormatToMcHint, parseResourcePackArchive, stripMcFormatting } from './resourcePackParser';
+import {
+  buildServerReadmeTxt,
+  buildServerStartBat,
+  shouldIncludeFileInServerPack,
+} from './serverPackLogic';
+import type { ModLoader, ServerModClassification } from '../types/modpack';
 
 export async function computeSha1Hex(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
@@ -229,6 +235,7 @@ export async function parseAllModsFromFiles(
         authors: meta.authors,
         description: meta.description,
         homepageUrl: meta.homepageUrl,
+        environment: meta.environment,
         fileSize: vf.size,
         sha1,
         dependencies: meta.dependencies,
@@ -735,5 +742,67 @@ export async function writePackFilesToDirectoryHandle(
     await writable.close();
   }
 }
+
+export async function buildServerPackZipArchive(params: {
+  packName: string;
+  mcVersion: string;
+  loader: ModLoader;
+  loaderVersion?: string;
+  files: VirtualPackFile[];
+  classifications: ServerModClassification[];
+  includeConfig: boolean;
+  includeScripts: boolean;
+  onProgress?: (percent: number, currentFile: string) => void;
+}): Promise<{ blob: Blob; fileCount: number; skippedFiles: string[] }> {
+  const zip = new JSZip();
+  const includedMods = params.classifications.filter((c) => c.include);
+  const excludedMods = params.classifications.filter((c) => !c.include);
+  const includedSet = new Set(includedMods.map((m) => m.fileName.toLowerCase()));
+
+  const selectedFiles = params.files.filter((f) =>
+    shouldIncludeFileInServerPack(f.relativePath, {
+      includedModFileNames: includedSet,
+      includeConfig: params.includeConfig,
+      includeScripts: params.includeScripts,
+    })
+  );
+
+  let packedCount = 0;
+  const skippedFiles: string[] = [];
+
+  for (let i = 0; i < selectedFiles.length; i++) {
+    const f = selectedFiles[i];
+    try {
+      const bytes = await readPackFileBytesSafely(f);
+      zip.file(f.relativePath.replace(/\\/g, '/'), bytes);
+      packedCount++;
+    } catch {
+      skippedFiles.push(f.relativePath);
+    }
+    params.onProgress?.(Math.round(((i + 1) / Math.max(selectedFiles.length, 1)) * 75), f.relativePath);
+  }
+
+  zip.file(
+    'SERVER_README.txt',
+    buildServerReadmeTxt({
+      packName: params.packName,
+      mcVersion: params.mcVersion,
+      loader: params.loader,
+      loaderVersion: params.loaderVersion,
+      includedMods,
+      excludedMods,
+    })
+  );
+  zip.file('start-server.bat', buildServerStartBat(params.mcVersion, params.loader));
+  zip.file('eula.txt', '# Поменяйте false на true после ознакомления с Minecraft EULA (https://aka.ms/MinecraftEULA)\r\neula=false\r\n');
+
+  const blob = await zip.generateAsync(
+    { type: 'blob', compression: 'STORE' },
+    (meta) => params.onProgress?.(75 + Math.round(meta.percent * 0.25), meta.currentFile || 'Сборка серверного ZIP...')
+  );
+
+  return { blob, fileCount: packedCount, skippedFiles };
+}
+
 
 

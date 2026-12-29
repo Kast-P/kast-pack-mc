@@ -1,7 +1,8 @@
-import { Archive, ArrowRightLeft, Download, FolderCheck, FolderPlus, RefreshCw, Search } from 'lucide-react';
+import { Archive, ArrowRightLeft, Download, Image as ImageIcon, RefreshCw, Search, Server } from 'lucide-react';
 import type { ModLoader, ModpackEnvironment, ParsedMod, StagedArchiveSummary } from '../types/modpack';
 import { formatBytes } from '../utils/modParser';
 import { ArchiveReadyBar } from './ArchiveReadyBar';
+import { useI18n } from '../i18n/I18nContext';
 
 export type BackupDestination = 'download' | 'subfolder' | 'custom_folder';
 
@@ -10,19 +11,16 @@ interface OverviewBackupPanelProps {
   mods: ParsedMod[];
   availableMcVersions: string[];
   onOverrideEnv: (mcVersion: string, loader: ModLoader) => void;
-  backupDest: BackupDestination;
-  onChangeBackupDest: (dest: BackupDestination) => void;
-  backupSubfolder: string;
-  onChangeBackupSubfolder: (val: string) => void;
   onCreateBackup: () => void;
   isBackingUp: boolean;
   backupProgress: number;
   backupCurrentFile: string;
   onGoToModsAndCheck: () => void;
+  onGoToResourcePacks: () => void;
+  onGoToServerPack: () => void;
   onGoToMigration: () => void;
   onExportCsv: () => void;
   onExportMarkdown: () => void;
-  supportsFsAccess: boolean;
   stagedSummary: StagedArchiveSummary;
   isPackingFullMods: boolean;
   onDownloadFullModsFolder: () => void;
@@ -41,24 +39,22 @@ export function OverviewBackupPanel({
   mods,
   availableMcVersions,
   onOverrideEnv,
-  backupDest,
-  onChangeBackupDest,
-  backupSubfolder,
-  onChangeBackupSubfolder,
   onCreateBackup,
   isBackingUp,
   backupProgress,
   backupCurrentFile,
   onGoToModsAndCheck,
+  onGoToResourcePacks,
+  onGoToServerPack,
   onGoToMigration,
   onExportCsv,
   onExportMarkdown,
-  supportsFsAccess,
   stagedSummary,
   isPackingFullMods,
   onDownloadFullModsFolder,
   onDownloadStagedOnlyBundle,
 }: OverviewBackupPanelProps) {
+  const { t } = useI18n();
   const updatesCount = mods.filter((m) => m.updateStatus === 'update_available').length;
   const updatedCount = mods.filter((m) => m.updateStatus === 'updated').length;
 
@@ -135,9 +131,9 @@ export function OverviewBackupPanel({
           <div className="text-xs text-slate-500">До сжатия в ZIP</div>
         </div>
         <div className="rounded-xl border border-slate-800 bg-[#131920] px-5 py-4 space-y-1">
-          <div className="text-xs text-slate-400">Содержимое</div>
+          <div className="text-xs text-slate-400">Ресурспаков / миров</div>
           <div className="font-mono text-2xl font-semibold text-slate-100 tabular-nums">
-            {env.savesCount} {env.savesCount === 1 ? 'мир' : 'миров'}
+            {env.resourcePacksCount ?? 0} / {env.savesCount}
           </div>
           <div className="text-xs text-slate-500">
             {[env.hasConfig && 'config', env.hasResourcePacks && 'resourcepacks', env.hasShaderPacks && 'shaders']
@@ -155,7 +151,7 @@ export function OverviewBackupPanel({
             <div className="flex items-start justify-between gap-4">
               <div className="space-y-1">
                 <h2 className="font-display text-xl font-semibold text-slate-100">
-                  Шаг 1. Полная резервная копия сборки
+                  {t('overview.backupTitle')}
                 </h2>
                 <p className="text-sm text-slate-400">
                   Архивирует всю папку (сохранения, моды, настройки, ресурспаки) с DEFLATE-сжатием,
@@ -165,68 +161,9 @@ export function OverviewBackupPanel({
               <Archive className="h-5 w-5 text-emerald-400 shrink-0 mt-1" aria-hidden="true" />
             </div>
 
-            <div className="space-y-3">
-              <div className="text-xs font-medium text-slate-300">Куда сохранить архив (.zip)</div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => onChangeBackupDest('download')}
-                  className={`flex items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-                    backupDest === 'download'
-                      ? 'border-emerald-500/70 bg-emerald-500/10 text-emerald-200'
-                      : 'border-slate-800 bg-[#0C1015] text-slate-300 hover:border-slate-700'
-                  }`}
-                >
-                  <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Скачать файл</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={env.accessMode !== 'fs_access'}
-                  onClick={() => onChangeBackupDest('subfolder')}
-                  title={env.accessMode !== 'fs_access' ? 'Доступно при открытии папки с прямой записью' : undefined}
-                  className={`flex items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-                    backupDest === 'subfolder'
-                      ? 'border-emerald-500/70 bg-emerald-500/10 text-emerald-200'
-                      : 'border-slate-800 bg-[#0C1015] text-slate-300 hover:border-slate-700'
-                  }`}
-                >
-                  <FolderCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Подпапка в сборке</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!supportsFsAccess}
-                  onClick={() => onChangeBackupDest('custom_folder')}
-                  title={!supportsFsAccess ? 'Браузер не поддерживает выбор папки записи' : undefined}
-                  className={`flex items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-                    backupDest === 'custom_folder'
-                      ? 'border-emerald-500/70 bg-emerald-500/10 text-emerald-200'
-                      : 'border-slate-800 bg-[#0C1015] text-slate-300 hover:border-slate-700'
-                  }`}
-                >
-                  <FolderPlus className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Другая папка</span>
-                </button>
-              </div>
-
-              {backupDest === 'subfolder' && (
-                <div className="pt-1">
-                  <label htmlFor="backup-subfolder-input" className="block text-xs text-slate-400 mb-1">
-                    Имя подпапки внутри сборки
-                  </label>
-                  <input
-                    id="backup-subfolder-input"
-                    type="text"
-                    value={backupSubfolder}
-                    onChange={(e) => onChangeBackupSubfolder(e.target.value)}
-                    placeholder="backups"
-                    className="w-full max-w-xs rounded-lg border border-slate-700 bg-[#0C1015] px-3 py-1.5 text-sm font-mono text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
-                  />
-                </div>
-              )}
+            <div className="rounded-lg border border-slate-800 bg-[#0C1015] p-3.5 text-xs text-slate-400 leading-relaxed">
+              Исходная папка на вашем компьютере не изменяется — программа собирает полный архив{' '}
+              <code className="text-slate-200">.zip</code> и скачивает его через браузер.
             </div>
 
             {isBackingUp && (
@@ -256,7 +193,7 @@ export function OverviewBackupPanel({
               className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-medium text-slate-950 hover:bg-emerald-400 transition-colors disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             >
               <Archive className="h-4 w-4 shrink-0" aria-hidden="true" />
-              {isBackingUp ? 'Архивация...' : 'Создать бэкап (.zip)'}
+              {isBackingUp ? 'Архивация...' : t('overview.backupBtn')}
             </button>
           </div>
         </section>
@@ -266,7 +203,7 @@ export function OverviewBackupPanel({
           <div className="space-y-4">
             <div className="space-y-1">
               <h2 className="font-display text-xl font-semibold text-slate-100">
-                Шаг 2. Параметры совместимости
+                {t('overview.compatTitle')}
               </h2>
               <p className="text-sm text-slate-400">
                 Программа автоматически определила версию игры и загрузчик. При желании вы можете скорректировать их вручную.
@@ -328,21 +265,39 @@ export function OverviewBackupPanel({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2.5 pt-4 border-t border-slate-800/80">
-            <button
-              type="button"
-              onClick={onGoToMigration}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0C1015] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-            >
-              <ArrowRightLeft className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
-              Перенести на другую версию
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onGoToResourcePacks}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0C1015] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap"
+              >
+                <ImageIcon className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                Ресурспаки ({env.resourcePacksCount ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={onGoToServerPack}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0C1015] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap"
+              >
+                <Server className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                Сделать серверную сборку
+              </button>
+              <button
+                type="button"
+                onClick={onGoToMigration}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0C1015] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap"
+              >
+                <ArrowRightLeft className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                Перенести версию
+              </button>
+            </div>
             <button
               type="button"
               onClick={onGoToModsAndCheck}
               className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-3.5 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             >
               <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              Проверить обновления ({env.modsCount})
+              {t('overview.checkUpdatesBtn', { count: env.modsCount })}
               <RefreshCw className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
             </button>
           </div>

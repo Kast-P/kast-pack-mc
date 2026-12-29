@@ -1,37 +1,36 @@
-import { FolderOpen, FolderUp, Play, ShieldCheck, Layers, RefreshCw } from 'lucide-react';
+import { FolderOpen, FolderPlus, Layers, Play, RefreshCw, ShieldCheck } from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
 import { DEMO_PACK_PRESETS } from '../utils/demoModpack';
 
 interface EmptyPackStateProps {
   selectedPresetId: string;
   onChangePreset: (id: string) => void;
-  onPickDirectoryFs: () => void;
   onPickDirectoryInput: () => void;
+  onOpenCreatePack: () => void;
   onLoadDemo: () => void;
   isLoading: boolean;
   loadNotice: string | null;
-  supportsFsAccess: boolean;
 }
 
 export function EmptyPackState({
   selectedPresetId,
   onChangePreset,
-  onPickDirectoryFs,
   onPickDirectoryInput,
+  onOpenCreatePack,
   onLoadDemo,
   isLoading,
   loadNotice,
-  supportsFsAccess,
 }: EmptyPackStateProps) {
+  const { t } = useI18n();
+
   return (
-    <div className="max-w-4xl mx-auto py-8 space-y-10">
+    <div className="max-w-5xl mx-auto py-8 space-y-10">
       <section className="space-y-4">
         <h1 className="font-display text-3xl sm:text-4xl font-semibold tracking-tight text-slate-100 text-balance">
-          Резервная копия и обновление вашей сборки Minecraft
+          {t('empty.title')}
         </h1>
         <p className="text-base text-slate-400 max-w-2xl leading-relaxed">
-          Выберите папку вашей сборки, чтобы автоматически заархивировать сохранения и моды в ZIP,
-          составить полную таблицу установленных версий и обновить устаревшие моды через Modrinth и CurseForge
-          под ваше ядро и версию игры.
+          {t('empty.subtitle')}
         </p>
       </section>
 
@@ -44,60 +43,56 @@ export function EmptyPackState({
         </div>
       )}
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-5 items-stretch">
         <div className="rounded-xl border border-slate-800 bg-[#131920] p-6 flex flex-col justify-between gap-6">
           <div className="space-y-3">
             <div className="flex items-center gap-2.5 text-slate-100 font-display text-lg font-medium">
               <FolderOpen className="h-5 w-5 text-emerald-400 shrink-0" aria-hidden="true" />
-              <h2>Открыть локальную сборку</h2>
+              <h2>{t('empty.openTitle')}</h2>
             </div>
-            <p className="text-sm text-slate-400 leading-relaxed">
-              Укажите корневую папку экземпляра Minecraft (например <code className="text-slate-300">.minecraft</code> или
-              папку профиля Prism / CurseForge / Modrinth). Файлы читаются локально в вашем браузере.
-            </p>
+            <p className="text-sm text-slate-400 leading-relaxed">{t('empty.openDesc')}</p>
           </div>
 
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={onPickDirectoryInput}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-medium text-slate-950 hover:bg-emerald-400 transition-colors disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+          >
+            <FolderOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {t('empty.openBtn')}
+          </button>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-[#131920] p-6 flex flex-col justify-between gap-6">
           <div className="space-y-3">
-            {supportsFsAccess && (
-              <button
-                type="button"
-                disabled={isLoading}
-                onClick={onPickDirectoryFs}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-medium text-slate-950 hover:bg-emerald-400 transition-colors disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-              >
-                <FolderOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
-                Выбрать папку (прямая запись)
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={isLoading}
-              onClick={onPickDirectoryInput}
-              className={`w-full inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-medium transition-colors disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-                supportsFsAccess
-                  ? 'border border-slate-700 bg-slate-800/60 text-slate-200 hover:bg-slate-800'
-                  : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
-              }`}
-            >
-              <FolderUp className="h-4 w-4 shrink-0" aria-hidden="true" />
-              Выбрать папку через проводник
-            </button>
+            <div className="flex items-center gap-2.5 text-slate-100 font-display text-lg font-medium">
+              <FolderPlus className="h-5 w-5 text-emerald-400 shrink-0" aria-hidden="true" />
+              <h2>{t('empty.createTitle')}</h2>
+            </div>
+            <p className="text-sm text-slate-400 leading-relaxed">{t('empty.createDesc')}</p>
           </div>
+
+          <button
+            type="button"
+            onClick={onOpenCreatePack}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-4 py-2.5 text-sm font-medium text-emerald-200 hover:bg-emerald-500/25 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+          >
+            <FolderPlus className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {t('empty.createBtn')}
+          </button>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#131920] p-6 flex flex-col justify-between gap-6">
           <div className="space-y-3">
             <div className="flex items-center gap-2.5 text-slate-100 font-display text-lg font-medium">
               <Play className="h-5 w-5 text-slate-300 shrink-0" aria-hidden="true" />
-              <h2>Проверить на тестовой сборке</h2>
+              <h2>{t('empty.demoTitle')}</h2>
             </div>
-            <p className="text-sm text-slate-400 leading-relaxed">
-              Загрузите демонстрационную сборку с устаревшими модами, чтобы сразу увидеть архивацию в ZIP,
-              таблицу версий и живой поиск обновлений через API Modrinth.
-            </p>
+            <p className="text-sm text-slate-400 leading-relaxed">{t('empty.demoDesc')}</p>
             <div className="pt-1">
               <label htmlFor="demo-preset-select" className="block text-xs font-medium text-slate-400 mb-1.5">
-                Профиль демо-сборки
+                {t('empty.demoLabel')}
               </label>
               <select
                 id="demo-preset-select"
@@ -121,7 +116,7 @@ export function EmptyPackState({
             className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800/80 px-4 py-2.5 text-sm font-medium text-slate-100 hover:bg-slate-700 transition-colors disabled:opacity-50 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
           >
             <Play className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {isLoading ? 'Загрузка сборки...' : 'Загрузить демо-сборку'}
+            {isLoading ? t('common.loading') : t('empty.demoBtn')}
           </button>
         </div>
       </div>
@@ -130,29 +125,23 @@ export function EmptyPackState({
         <div className="space-y-1.5">
           <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
             <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
-            <span>1. Полный ZIP-бэкап</span>
+            <span>{t('empty.feat1Title')}</span>
           </div>
-          <p className="text-sm text-slate-400">
-            Сжимает миры <code className="text-slate-300">saves</code>, конфиги и <code className="text-slate-300">mods</code> в один архив и сохраняет в выбранную папку.
-          </p>
+          <p className="text-sm text-slate-400">{t('empty.feat1Desc')}</p>
         </div>
         <div className="space-y-1.5">
           <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
             <Layers className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
-            <span>2. Инвентаризация модов</span>
+            <span>{t('empty.feat2Title')}</span>
           </div>
-          <p className="text-sm text-slate-400">
-            Читает манифесты внутри каждого <code className="text-slate-300">.jar</code>, определяет версию игры и ядро, экспортирует таблицу.
-          </p>
+          <p className="text-sm text-slate-400">{t('empty.feat2Desc')}</p>
         </div>
         <div className="space-y-1.5">
           <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
             <RefreshCw className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
-            <span>3. Сверка и обновление</span>
+            <span>{t('empty.feat3Title')}</span>
           </div>
-          <p className="text-sm text-slate-400">
-            Ищет новые релизы строго под ваш загрузчик и версию Minecraft, затем скачивает и заменяет файлы.
-          </p>
+          <p className="text-sm text-slate-400">{t('empty.feat3Desc')}</p>
         </div>
       </section>
     </div>
